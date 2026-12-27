@@ -331,6 +331,27 @@ func runStaticLints(file string, m *Manifest) []ValidationError {
 		}
 	}
 
+	// Lint 9: REVERSIBILITY_GUARD_INVALID
+	if m.Spec.ReversibilityGuard != nil {
+		cond := strings.TrimSpace(m.Spec.ReversibilityGuard.Condition)
+		if !strings.Contains(cond, "==") && !strings.Contains(cond, "!=") {
+			errs = append(errs, ValidationError{
+				File:    file,
+				Code:    CodeReversibilityGuard,
+				Field:   "spec.reversibilityGuard.condition",
+				Message: "reversibilityGuard condition must be a simple == or != comparison",
+			})
+		}
+		if m.Spec.ReversibilityGuard.OnViolation != "escalate_gate" && m.Spec.ReversibilityGuard.OnViolation != "route_dlq" {
+			errs = append(errs, ValidationError{
+				File:    file,
+				Code:    CodeReversibilityGuard,
+				Field:   "spec.reversibilityGuard.onViolation",
+				Message: "onViolation must be escalate_gate or route_dlq",
+			})
+		}
+	}
+
 	// Lint 4 (extended): TEMPLATE_SANDBOX_VIOLATION on spec.shadow templates.
 	if m.Spec.Shadow != nil {
 		if m.Spec.Shadow.ResourceKey != "" {

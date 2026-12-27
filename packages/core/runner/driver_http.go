@@ -102,20 +102,39 @@ func (d *HTTPDriver) ExecuteForward(ctx context.Context, req ExecRequest) (*Exec
 	return d.do(ctx, req.Manifest, req.Operation, req.Context)
 }
 
-// ExecuteCompensate checks strict_cas drift via preflight before dispatching compensate.
+// ExecuteCompensate checks reversibilityGuard and strict_cas drift via preflight before dispatching compensate.
 func (d *HTTPDriver) ExecuteCompensate(ctx context.Context, req ExecRequest) (*ExecResult, error) {
-	if req.Manifest.Spec.DriftCheck != nil && req.Manifest.Spec.DriftCheck.Mode == "strict_cas" {
+	needPreflight := (req.Manifest.Spec.DriftCheck != nil && req.Manifest.Spec.DriftCheck.Mode == "strict_cas") ||
+		req.Manifest.Spec.ReversibilityGuard != nil
+	var curr *ExecResult
+	if needPreflight {
 		if req.Manifest.Spec.Preflight == nil {
-			return nil, fmt.Errorf("%w: strict_cas requires spec.preflight on http driver", ErrDriftDetected)
+			return nil, fmt.Errorf("%w: preflight required on http driver for driftCheck/reversibilityGuard", ErrDriftDetected)
 		}
-		curr, err := d.do(ctx, req.Manifest, req.Manifest.Spec.Preflight, req.Context)
+		var err error
+		curr, err = d.do(ctx, req.Manifest, req.Manifest.Spec.Preflight, req.Context)
 		if err != nil {
 			if errors.Is(err, ErrNonRetryable) {
 				return nil, fmt.Errorf("%w: preflight lookup failed: %v", ErrDriftDetected, err)
 			}
 			return nil, err
 		}
-		ok, err := evalDriftExpression(req.Manifest.Spec.DriftCheck.Expression, curr.Extracted, req.Context.Preflight, req.Context.Forward)
+	}
+	if g := req.Manifest.Spec.ReversibilityGuard; g != nil {
+		ok, err := EvalConditionExpression(g.Condition, curr.Extracted, req.Context.Preflight, req.Context.Forward)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrGuardViolation, err)
+		}
+		if !ok {
+			reason := g.Reason
+			if reason == "" {
+				reason = fmt.Sprintf("condition %q evaluated false", g.Condition)
+			}
+			return nil, fmt.Errorf("%w: %s", ErrGuardViolation, reason)
+		}
+	}
+	if req.Manifest.Spec.DriftCheck != nil && req.Manifest.Spec.DriftCheck.Mode == "strict_cas" {
+		ok, err := EvalConditionExpression(req.Manifest.Spec.DriftCheck.Expression, curr.Extracted, req.Context.Preflight, req.Context.Forward)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrDriftDetected, err)
 		}
@@ -227,9 +246,9 @@ func isRetryableHTTPStatus(m *ocs.Manifest, code int) bool {
 	return false
 }
 
-// evalDriftExpression safely evaluates simple "lhs == rhs" or "lhs != rhs" expressions
-// without arbitrary eval. Field lookups resolve against current preflight, forward, or preflight maps.
-func evalDriftExpression(expr string, current, preflight, forward map[string]any) (bool, error) {
+// EvalConditionExpression safely evaluates simple "lhs == rhs" or "lhs != rhs" expressions
+// without arbitrary eval. Field lookups resolve against current preflight, forward, or literal booleans/strings.
+func EvalConditionExpression(expr string, current, preflight, forward map[string]any) (bool, error) {
 	trimmed := strings.TrimSpace(expr)
 	if trimmed == "" {
 		return true, nil
@@ -244,7 +263,7 @@ func evalDriftExpression(expr string, current, preflight, forward map[string]any
 		op = "!="
 		parts = strings.SplitN(trimmed, "!=", 2)
 	default:
-		return false, fmt.Errorf("unsupported drift expression %q (expected == or !=)", expr)
+		return false, fmt.Errorf("unsupported condition expression %q (expected == or !=)", expr)
 	}
 	lhs, err := resolveDriftOperand(strings.TrimSpace(parts[0]), current, preflight, forward)
 	if err != nil {
@@ -264,6 +283,17 @@ func evalDriftExpression(expr string, current, preflight, forward map[string]any
 }
 
 func resolveDriftOperand(token string, current, preflight, forward map[string]any) (any, error) {
+	switch token {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	case "null":
+		return nil, nil
+	}
+	if len(token) >= 2 && ((token[0] == '"' && token[len(token)-1] == '"') || (token[0] == '\'' && token[len(token)-1] == '\'')) {
+		return token[1 : len(token)-1], nil
+	}
 	switch {
 	case strings.HasPrefix(token, "current."):
 		return ExtractDotPath(current, token[len("current."):])

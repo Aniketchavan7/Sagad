@@ -18,3 +18,11 @@ linters:
         linters:
           - gosec
         text: "G204"
+      - path: packages/core/verify/fault_proxy\.go
+        linters:
+          - gosec
+        text: "G704"
+      - path: packages/core/verify/verifier\.go
+        linters:
+          - gosec
+        text: "G204"

@@ -2,6 +2,7 @@ package ocs_test
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
@@ -382,5 +383,50 @@ spec:
 				t.Fatalf("expected error code %q, got %v", tc.wantCode, errs)
 			}
 		})
+	}
+}
+
+func TestReversibilityGuardValidation(t *testing.T) {
+	valid := `apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: guard.valid
+  version: 0.1.0
+spec:
+  reversibility: reversible
+  driver: http
+  inputSchema:
+    type: object
+  preflight:
+    timeoutMs: 1000
+    method: GET
+    url: "https://example.com/item"
+    extract:
+      invoice_finalized: "$.invoice_finalized"
+  forward:
+    timeoutMs: 1000
+    method: POST
+    url: "https://example.com/item"
+  compensate:
+    timeoutMs: 1000
+    method: DELETE
+    url: "https://example.com/item"
+  reversibilityGuard:
+    condition: "current.invoice_finalized != true"
+    onViolation: route_dlq
+    reason: "already finalized"
+`
+	if _, errs := ocs.ValidateBytes("valid_guard.yaml", []byte(valid)); len(errs) != 0 {
+		t.Fatalf("expected valid reversibilityGuard, got %v", errs)
+	}
+
+	badCond := strings.Replace(valid, `"current.invoice_finalized != true"`, `"invalid_expr"`, 1)
+	if _, errs := ocs.ValidateBytes("bad_cond.yaml", []byte(badCond)); !hasCode(errs, ocs.CodeReversibilityGuard) {
+		t.Fatalf("expected %s for invalid condition, got %v", ocs.CodeReversibilityGuard, errs)
+	}
+
+	badAction := strings.Replace(valid, "route_dlq", "ignore_silently", 1)
+	if _, errs := ocs.ValidateBytes("bad_action.yaml", []byte(badAction)); len(errs) == 0 {
+		t.Fatalf("expected validation error for invalid onViolation enum")
 	}
 }

@@ -25,6 +25,9 @@ var (
 	// ErrIndeterminateOutcome signals a post-dispatch error (timeout, EOF, reset)
 	// where the remote mutation may or may not have committed.
 	ErrIndeterminateOutcome = errors.New("runner: indeterminate outcome")
+	// ErrGuardViolation signals that a manifest's spec.reversibilityGuard condition
+	// evaluated false before compensation (e.g., credit consumed by a finalized invoice).
+	ErrGuardViolation = errors.New("runner: reversibility guard violated")
 )
 
 // IsProvenNonDispatchedError reports whether err proves a mutation was never
@@ -190,7 +193,7 @@ func scrubErr(err error, secretVal string) error {
 	}
 	msg = string(audit.ScrubSecrets([]byte(msg)))
 	// Preserve sentinel errors for errors.Is checks while guaranteeing scrubbed text.
-	for _, s := range []error{ErrDriftDetected, ErrSSRFBlocked, ErrSecretNotFound, ErrUnsupportedDriver, ErrNonRetryable, ErrIndeterminateOutcome} {
+	for _, s := range []error{ErrDriftDetected, ErrGuardViolation, ErrSSRFBlocked, ErrSecretNotFound, ErrUnsupportedDriver, ErrNonRetryable, ErrIndeterminateOutcome} {
 		if errors.Is(err, s) {
 			return fmt.Errorf("%w: %s", s, msg)
 		}

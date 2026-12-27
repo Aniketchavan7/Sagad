@@ -1,0 +1,111 @@
+// Package verify implements the deterministic 6-phase fault-injection contract
+// verifier (`sagactl verify`) for OCS manifests and standalone MCP tool pairs.
+package verify
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+// Mode selects how the verifier drives the tool under test.
+type Mode string
+
+const (
+	ModeManifest Mode = "manifest"
+	ModeMCP      Mode = "mcp"
+)
+
+// PhaseName identifies one phase in the deterministic 6-phase fault matrix.
+type PhaseName string
+
+const (
+	PhaseHappyPathRoundtrip    PhaseName = "HAPPY_PATH_ROUNDTRIP"
+	PhaseClientRetryDedup      PhaseName = "CLIENT_RETRY_DEDUP"
+	PhaseMidForwardTimeout     PhaseName = "MID_FORWARD_TIMEOUT_UNKNOWN"
+	PhaseConcurrentDriftCAS    PhaseName = "CONCURRENT_DRIFT_CAS"
+	PhaseMidCompensateRecovery PhaseName = "MID_COMPENSATE_CRASH_RECOVERY"
+	PhaseGuardOrGateBoundary   PhaseName = "GUARD_OR_GATE_BOUNDARY"
+)
+
+// PhaseStatus reports the outcome of a single verification phase.
+type PhaseStatus string
+
+const (
+	StatusPass PhaseStatus = "PASS"
+	StatusFail PhaseStatus = "FAIL"
+	StatusSkip PhaseStatus = "SKIP"
+)
+
+// PhaseResult captures timing, status, and diagnostic evidence for one phase.
+type PhaseResult struct {
+	Phase      PhaseName   `json:"phase"`
+	Status     PhaseStatus `json:"status"`
+	DurationMs int64       `json:"duration_ms"`
+	Detail     string      `json:"detail,omitempty"`
+	Before     string      `json:"before,omitempty"`
+	After      string      `json:"after,omitempty"`
+}
+
+// Report is the complete output emitted by sagactl verify.
+type Report struct {
+	ToolName   string        `json:"tool_name"`
+	Mode       Mode          `json:"mode"`
+	Phases     []PhaseResult `json:"phases"`
+	Passed     int           `json:"passed"`
+	Failed     int           `json:"failed"`
+	Skipped    int           `json:"skipped"`
+	AllPassed  bool          `json:"all_passed"`
+	DurationMs int64         `json:"duration_ms"`
+}
+
+func (r *Report) finalize() {
+	r.Passed = 0
+	r.Failed = 0
+	r.Skipped = 0
+	var total int64
+	for _, p := range r.Phases {
+		total += p.DurationMs
+		switch p.Status {
+		case StatusPass:
+			r.Passed++
+		case StatusFail:
+			r.Failed++
+		case StatusSkip:
+			r.Skipped++
+		}
+	}
+	r.DurationMs = total
+	r.AllPassed = r.Failed == 0
+}
+
+// FormatTable renders a human-readable terminal scorecard.
+func (r *Report) FormatTable() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Sagad Fault Verification Report: %s (mode=%s)\n", r.ToolName, r.Mode)
+	fmt.Fprintf(&b, "%-32s %-6s %8s  %s\n", "PHASE", "STATUS", "TIME", "DETAIL")
+	for _, p := range r.Phases {
+		fmt.Fprintf(&b, "%-32s %-6s %6dms  %s\n", p.Phase, p.Status, p.DurationMs, p.Detail)
+	}
+	fmt.Fprintf(&b, "Summary: %d passed, %d failed, %d skipped (%dms)\n", r.Passed, r.Failed, r.Skipped, r.DurationMs)
+	return b.String()
+}
+
+// FormatJSON renders a pretty-printed machine-readable JSON report.
+func (r *Report) FormatJSON() ([]byte, error) {
+	return json.MarshalIndent(r, "", "  ")
+}
+
+// FormatMarkdown renders a GitHub PR comment / step summary table.
+func (r *Report) FormatMarkdown() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "### Sagad Verify: `%s` (`%s`)\n\n", r.ToolName, r.Mode)
+	b.WriteString("| Phase | Status | Time | Detail |\n")
+	b.WriteString("|---|---|---|---|\n")
+	for _, p := range r.Phases {
+		detail := strings.ReplaceAll(p.Detail, "|", "\\|")
+		fmt.Fprintf(&b, "| `%s` | **%s** | %dms | %s |\n", p.Phase, p.Status, p.DurationMs, detail)
+	}
+	fmt.Fprintf(&b, "\n**Summary:** %d passed, %d failed, %d skipped (%dms)\n", r.Passed, r.Failed, r.Skipped, r.DurationMs)
+	return b.String()
+}

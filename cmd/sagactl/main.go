@@ -55,6 +55,7 @@ func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
 	})
 
 	root.AddCommand(newValidateCmd())
+	root.AddCommand(newVerifyCmd())
 	root.AddCommand(newAddCmd())
 	root.AddCommand(newPlanCmd())
 	root.AddCommand(newFuzzCmd())

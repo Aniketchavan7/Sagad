@@ -56,9 +56,10 @@ type Spec struct {
 	InputSchema   map[string]any `json:"inputSchema" yaml:"inputSchema"`
 	Preflight     *Operation     `json:"preflight,omitempty" yaml:"preflight,omitempty"`
 	Forward       *Operation     `json:"forward" yaml:"forward"`
-	Compensate    *Operation     `json:"compensate,omitempty" yaml:"compensate,omitempty"`
-	DriftCheck    *DriftCheck    `json:"driftCheck,omitempty" yaml:"driftCheck,omitempty"`
-	Audit         *AuditConfig   `json:"audit,omitempty" yaml:"audit,omitempty"`
+	Compensate         *Operation          `json:"compensate,omitempty" yaml:"compensate,omitempty"`
+	DriftCheck         *DriftCheck         `json:"driftCheck,omitempty" yaml:"driftCheck,omitempty"`
+	ReversibilityGuard *ReversibilityGuard `json:"reversibilityGuard,omitempty" yaml:"reversibilityGuard,omitempty"`
+	Audit              *AuditConfig        `json:"audit,omitempty" yaml:"audit,omitempty"`
 	Shadow        *ShadowConfig  `json:"shadow,omitempty" yaml:"shadow,omitempty"`
 }
 
@@ -104,6 +105,14 @@ type DriftCheck struct {
 	Expression string `json:"expression,omitempty" yaml:"expression,omitempty"`
 }
 
+// ReversibilityGuard declares a conditional reversibility predicate evaluated
+// before compensation (e.g., verifying a credit has not been consumed by a finalized invoice).
+type ReversibilityGuard struct {
+	Condition   string `json:"condition" yaml:"condition"`
+	OnViolation string `json:"onViolation" yaml:"onViolation"` // "escalate_gate" or "route_dlq"
+	Reason      string `json:"reason,omitempty" yaml:"reason,omitempty"`
+}
+
 // AuditConfig configures secret redaction and retention metadata.
 type AuditConfig struct {
 	RedactFields   []string `json:"redactFields,omitempty" yaml:"redactFields,omitempty"`
@@ -139,5 +148,6 @@ const (
 	CodeSecretRedaction        = "SECRET_REDACTION_REQUIRED"
 	CodeReadOnlyMutation       = "READ_ONLY_MUTATION_FIELDS"
 	CodeRetryBackoffInversion  = "RETRY_BACKOFF_INVERSION"
-	CodeDriftCheckIncomplete   = "DRIFT_CHECK_INCOMPLETE"
+	CodeDriftCheckIncomplete    = "DRIFT_CHECK_INCOMPLETE"
+	CodeReversibilityGuard      = "REVERSIBILITY_GUARD_INVALID"
 )
