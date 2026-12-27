@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -30,10 +31,18 @@ import (
 )
 
 // Version is overridden at link time via -ldflags "-X main.Version=...".
-var Version = "v0.1.0-alpha"
+var Version = "dev"
 
 func versionString() string {
-	return fmt.Sprintf("sagad %s", Version)
+	v := Version
+	if v == "" || v == "dev" {
+		if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+			v = bi.Main.Version
+		} else {
+			v = "dev"
+		}
+	}
+	return fmt.Sprintf("sagad %s", v)
 }
 
 func envOr(key, fallback string) string {

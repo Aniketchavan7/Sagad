@@ -30,6 +30,7 @@ func newVerifyCmd() *cobra.Command {
 		stamp            bool
 		asJSON           bool
 		asMarkdown       bool
+		asJUnit          bool
 	)
 
 	cmd := &cobra.Command{
@@ -115,6 +116,12 @@ func newVerifyCmd() *cobra.Command {
 					return err
 				}
 				_, _ = fmt.Fprintln(cmd.OutOrStdout(), string(b))
+			case asJUnit:
+				b, err := report.FormatJUnit()
+				if err != nil {
+					return err
+				}
+				_, _ = fmt.Fprintln(cmd.OutOrStdout(), string(b))
 			case asMarkdown:
 				_, _ = fmt.Fprint(cmd.OutOrStdout(), report.FormatMarkdown())
 			default:
@@ -155,5 +162,6 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().StringVar(&probeTool, "probe-tool", "", "Optional read-only probe tool name (mcp mode)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON report")
 	cmd.Flags().BoolVar(&asMarkdown, "markdown", false, "Emit GitHub PR comment / step summary markdown report")
+	cmd.Flags().BoolVar(&asJUnit, "junit", false, "Emit JUnit XML report for CI test tabs")
 	return cmd
 }
