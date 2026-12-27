@@ -122,6 +122,15 @@ jobs:
           echo '{"charge_id":"ch_4401","amount_cents":120000,"reason":"requested_by_customer"}' > /tmp/refund_input.json
           /tmp/sagactl verify --manifest compensators/stripe/refund_create.yaml --input /tmp/refund_input.json --target-url http://127.0.0.1:9998 --markdown
 
+          # Prove external-repo execution: build from ACTION_PATH while cwd is a clean temp dir
+          ACTION_PATH="$(pwd)"
+          EXT_DIR="$(mktemp -d)"
+          cp compensators/stripe/refund_create.yaml "$EXT_DIR/refund_create.yaml"
+          cp /tmp/refund_input.json "$EXT_DIR/input.json"
+          (cd "$ACTION_PATH" && go build -o /tmp/sagactl-ext ./cmd/sagactl)
+          (cd "$EXT_DIR" && /tmp/sagactl-ext validate refund_create.yaml && /tmp/sagactl-ext verify --manifest refund_create.yaml --input input.json --target-url http://127.0.0.1:9998 --markdown > /dev/null)
+          rm -rf "$EXT_DIR" /tmp/sagactl-ext
+
   test-quickstart-e2e:
     runs-on: ubuntu-latest
     services:

@@ -282,6 +282,19 @@ sagactl verify --suite examples/verify-suite/suite.yaml --report-out verify-repo
 make verify-live  # runs env-gated tests when SAGAD_STRIPE_TEST_KEY / SAGAD_TEST_POSTGRES_DSN / SAGAD_GITHUB_TEST_TOKEN are set
 ```
 
+### GitHub Action (`Sagad Verify`)
+
+```yaml
+- uses: ArulSrivastva/Sagad@v0.1.1
+  with:
+    manifests: compensators/
+    verify-manifest: compensators/stripe/customer_balance_credit.yaml
+    input-file: test/sample_input.json
+    junit-out: reports/sagad-verify.xml
+```
+
+Outputs: `report-markdown` (also appended to `$GITHUB_STEP_SUMMARY`) and `junit-path` (when `junit-out` is set).
+
 ---
 
 ## Contributing
