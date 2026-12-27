@@ -370,7 +370,7 @@ func (c *Coordinator) BuildRollbackPlan(ctx context.Context, runID string) ([]Ro
 					State:         state,
 					Action:        ActionCompensate,
 				})
-			case "irreversible":
+			case "irreversible", "delayed_recall":
 				plan = append(plan, RollbackAction{
 					StepSeq:       s.StepSeq,
 					ToolName:      s.ToolName,

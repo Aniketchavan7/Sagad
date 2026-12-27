@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
+	"github.com/ArulSrivastva/Sagad/packages/core/runner"
 	"github.com/ArulSrivastva/Sagad/packages/core/saga"
 )
 
@@ -24,12 +25,16 @@ const (
 	HeaderRunID           = "X-Sagad-Run-ID"
 
 	// JSON-RPC 2.0 error codes (fail-closed).
-	CodeLedgerUnavailable = -32001
-	CodePolicyDenied      = -32002
-	CodeAwaitingGate      = -32003
-	CodeRunFenced         = -32004
-	CodeRunOwnerMismatch  = -32005
-	CodeHeaderMismatch    = -32020
+	CodeLedgerUnavailable    = -32001
+	CodePolicyDenied         = -32002
+	CodeAwaitingGate         = -32003
+	CodeRunFenced            = -32004
+	CodeRunOwnerMismatch     = -32005
+	CodeSSRFBlocked          = -32006
+	CodeSecretUnavailable    = -32007
+	CodeUpstreamIndeterminate = -32008
+	CodeToolExecutionFailed  = -32009
+	CodeHeaderMismatch       = -32020
 
 	maxMCPBodyBytes = 1 << 20 // 1 MiB.
 )
@@ -149,7 +154,15 @@ func (h *MCPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeRPCError(w, http.StatusBadRequest, req.ID, CodeHeaderMismatch, "HeaderMismatch", "Mcp-Name header does not match params.name")
 			return
 		}
-		args, _ := req.Params["arguments"].(map[string]any)
+		var args map[string]any
+		if rawArgs, exists := req.Params["arguments"]; exists && rawArgs != nil {
+			var ok bool
+			args, ok = rawArgs.(map[string]any)
+			if !ok {
+				writeRPCError(w, http.StatusBadRequest, req.ID, -32602, "invalid params", "params.arguments must be a JSON object")
+				return
+			}
+		}
 		if args == nil {
 			args = map[string]any{}
 		}
@@ -183,6 +196,14 @@ func (h *MCPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				writeRPCError(w, http.StatusConflict, req.ID, CodeRunFenced, "RUN_FENCED", err.Error())
 			case errors.Is(err, saga.ErrRunOwnerMismatch):
 				writeRPCError(w, http.StatusForbidden, req.ID, CodeRunOwnerMismatch, "RUN_OWNER_MISMATCH", err.Error())
+			case errors.Is(err, runner.ErrSSRFBlocked):
+				writeRPCError(w, http.StatusForbidden, req.ID, CodeSSRFBlocked, "SSRF_BLOCKED", err.Error())
+			case errors.Is(err, runner.ErrSecretNotFound):
+				writeRPCError(w, http.StatusInternalServerError, req.ID, CodeSecretUnavailable, "SECRET_UNAVAILABLE", err.Error())
+			case errors.Is(err, runner.ErrIndeterminateOutcome):
+				writeRPCError(w, http.StatusGatewayTimeout, req.ID, CodeUpstreamIndeterminate, "UPSTREAM_INDETERMINATE", err.Error())
+			case errors.Is(err, runner.ErrNonRetryable), errors.Is(err, runner.ErrUnsupportedDriver):
+				writeRPCError(w, http.StatusBadGateway, req.ID, CodeToolExecutionFailed, "TOOL_EXECUTION_FAILED", err.Error())
 			default:
 				writeRPCError(w, http.StatusServiceUnavailable, req.ID, CodeLedgerUnavailable, "LEDGER_UNAVAILABLE", err.Error())
 			}

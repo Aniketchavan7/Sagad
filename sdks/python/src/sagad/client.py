@@ -19,6 +19,8 @@ from .errors import (
     HeaderMismatchError,
     LedgerUnavailableError,
     PolicyDeniedError,
+    RunFencedError,
+    RunOwnerMismatchError,
     SagadError,
 )
 
@@ -215,6 +217,10 @@ class SagadClient:
                 reason=reason,
                 data=data,
             )
+        if code == -32004:
+            raise RunFencedError(msg, code=code, data=data)
+        if code == -32005:
+            raise RunOwnerMismatchError(msg, code=code, data=data)
         if code == -32020:
             raise HeaderMismatchError(msg, code=code, data=data)
         raise SagadError(msg, code=code, data=data)

@@ -7,6 +7,8 @@ from .errors import (
     HeaderMismatchError,
     LedgerUnavailableError,
     PolicyDeniedError,
+    RunFencedError,
+    RunOwnerMismatchError,
     SagadError,
 )
 
@@ -19,6 +21,8 @@ __all__ = [
     "LedgerUnavailableError",
     "PolicyDeniedError",
     "AwaitingGateError",
+    "RunFencedError",
+    "RunOwnerMismatchError",
     "HeaderMismatchError",
     "AuthenticationError",
 ]

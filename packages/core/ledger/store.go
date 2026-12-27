@@ -157,6 +157,14 @@ func nullableJSON(b []byte) any {
 	return b
 }
 
+// nonEmptyJSON normalizes nil or empty byte slices to "{}" for NOT NULL JSONB columns.
+func nonEmptyJSON(b []byte) []byte {
+	if len(b) == 0 {
+		return []byte("{}")
+	}
+	return b
+}
+
 // nullableString converts an empty string to SQL NULL for optional text columns.
 func nullableString(s string) any {
 	if s == "" {

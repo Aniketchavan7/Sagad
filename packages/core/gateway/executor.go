@@ -192,7 +192,16 @@ func (e *Executor) ExecuteToolCall(ctx context.Context, req CallRequest) (*CallR
 	switch dec.Action {
 	case policy.ActionGateApproval:
 		gateBytes, _ := json.Marshal(map[string]any{"rule_id": dec.RuleID, "reason": dec.Reason})
-		if err := e.coord.TransitionStep(ctx, req.RunID, stepSeq, saga.StateAwaitingGate, gateBytes); err != nil {
+		if err := e.store.WithTx(ctx, func(tx ledger.Tx) error {
+			run, txErr := tx.GetRun(ctx, req.RunID)
+			if txErr != nil {
+				return txErr
+			}
+			if saga.IsFencedRunStatus(saga.RunStatus(run.Status)) {
+				return fmt.Errorf("%w: run %s is in status %s", saga.ErrRunFenced, req.RunID, run.Status)
+			}
+			return e.coord.TransitionStepTx(ctx, tx, req.RunID, stepSeq, saga.StateAwaitingGate, gateBytes)
+		}); err != nil {
 			return nil, err
 		}
 		if e.gateSvc != nil {
@@ -260,6 +269,7 @@ func referencedForwardKeys(op *ocs.Operation) []string {
 		return nil
 	}
 	sources := []string{op.URL, op.BodyTemplate}
+	sources = append(sources, op.Params...)
 	for _, v := range op.Headers {
 		sources = append(sources, v)
 	}
@@ -376,21 +386,22 @@ func (e *Executor) executeForwardWithLease(ctx context.Context, manifest *ocs.Ma
 	defer func() { _ = e.coord.ReleaseLease(context.WithoutCancel(ctx), step.RunID, step.StepSeq, e.workerID) }()
 
 	res, err := e.runner.RunForward(ctx, manifest, tc)
+	persistCtx := context.WithoutCancel(ctx)
 	if err != nil {
 		if !runner.IsProvenNonDispatchedError(err) {
 			errBytes, _ := json.Marshal(map[string]any{"error": err.Error()})
-			_ = e.coord.TransitionStep(ctx, step.RunID, step.StepSeq, saga.StateUnknown, errBytes)
+			_ = e.coord.TransitionStep(persistCtx, step.RunID, step.StepSeq, saga.StateUnknown, errBytes)
 			return nil, err
 		}
 		errBytes, _ := json.Marshal(map[string]any{
 			"error":                 err.Error(),
 			"proven_non_dispatched": true,
 		})
-		_ = e.coord.TransitionStep(ctx, step.RunID, step.StepSeq, saga.StateFailed, errBytes)
+		_ = e.coord.TransitionStep(persistCtx, step.RunID, step.StepSeq, saga.StateFailed, errBytes)
 		return nil, err
 	}
 	outBytes, _ := json.Marshal(res.Extracted)
-	if err := e.coord.TransitionStep(ctx, step.RunID, step.StepSeq, saga.StateCommitted, outBytes); err != nil {
+	if err := e.coord.TransitionStep(persistCtx, step.RunID, step.StepSeq, saga.StateCommitted, outBytes); err != nil {
 		return nil, err
 	}
 	return &CallResult{
@@ -757,12 +768,13 @@ func (e *Executor) compensateStep(ctx context.Context, runID string, stepSeq int
 	}
 
 	compRes, compErr := e.runner.RunCompensate(ctx, manifest, tc)
+	persistCtx := context.WithoutCancel(ctx)
 	if compErr != nil {
 		dlqReason := "compensation_failed"
 		if errors.Is(compErr, runner.ErrDriftDetected) {
 			dlqReason = "drift_detected"
 		}
-		if err := e.recordCompensationDLQ(ctx, step, dlqReason, compErr.Error()); err != nil {
+		if err := e.recordCompensationDLQ(persistCtx, step, dlqReason, compErr.Error()); err != nil {
 			return err
 		}
 		if resp != nil {
@@ -869,7 +881,10 @@ func (e *Executor) ReapExpiredLeases(ctx context.Context) error {
 				_ = e.recordCompensationDLQ(ctx, s, "compensation_max_attempts", fmt.Sprintf("stuck in COMPENSATING after %d attempts", attempts-1))
 				continue
 			}
-			s.OutputJSON = writeCompAttempts(s.OutputJSON, attempts)
+			updatedOutput := writeCompAttempts(s.OutputJSON, attempts)
+			if err := e.coord.TransitionStep(ctx, s.RunID, s.StepSeq, saga.StateCompensating, updatedOutput); err != nil {
+				continue
+			}
 			_ = e.compensateStep(ctx, s.RunID, s.StepSeq, s.ToolName, "reaper", nil)
 		}
 	}

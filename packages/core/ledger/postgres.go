@@ -294,7 +294,7 @@ func (t *postgresTx) CreateStep(ctx context.Context, s *Step) error {
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
 		s.ID, s.RunID, s.StepSeq, s.ToolName, s.Reversibility, s.State,
 		s.ForwardIdempotencyKey, s.CompensateIdempotencyKey,
-		s.InputJSON, nullableJSON(s.OutputJSON),
+		nonEmptyJSON(s.InputJSON), nullableJSON(s.OutputJSON),
 		nullableString(s.LeaseOwner), nullableTimePtr(s.LeaseExpiresAt),
 		s.CreatedAt.UTC(), s.UpdatedAt.UTC(),
 	)
@@ -437,7 +437,7 @@ func (t *postgresTx) SavePreSnapshot(ctx context.Context, snap *PreSnapshot) err
 		ctx,
 		`INSERT INTO pre_snapshots (id, run_id, step_seq, payload_json, captured_at)
 		 VALUES ($1, $2, $3, $4, $5)`,
-		snap.ID, snap.RunID, snap.StepSeq, snap.PayloadJSON, snap.CapturedAt.UTC(),
+		snap.ID, snap.RunID, snap.StepSeq, nonEmptyJSON(snap.PayloadJSON), snap.CapturedAt.UTC(),
 	)
 	return mapPGError(err)
 }
@@ -692,7 +692,7 @@ func (t *postgresTx) AppendAuditEvent(ctx context.Context, ev *AuditEvent) error
 			payload_json, prev_hash, event_hash, created_at
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
 		ev.ID, ev.RunID, ev.Seq, ev.StepSeq, ev.StateFrom, ev.StateTo,
-		ev.PayloadJSON, ev.PrevHash, ev.EventHash, ev.CreatedAt.UTC(),
+		nonEmptyJSON(ev.PayloadJSON), ev.PrevHash, ev.EventHash, ev.CreatedAt.UTC(),
 	)
 	return mapPGError(err)
 }

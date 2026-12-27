@@ -186,20 +186,21 @@ func (w *Worker) dispatchEntry(ctx context.Context, entry *ledger.OutboxEntry) e
 	}
 
 	res, execErr := w.runner.RunForward(ctx, manifest, tc)
+	persistCtx := context.WithoutCancel(ctx)
 	if execErr != nil {
 		if !runner.IsProvenNonDispatchedError(execErr) {
-			return w.markUnknown(ctx, entry.ID, entry.RunID, entry.StepSeq, execErr.Error())
+			return w.markUnknown(persistCtx, entry.ID, entry.RunID, entry.StepSeq, execErr.Error())
 		}
-		return w.markFailed(ctx, entry.ID, entry.RunID, entry.StepSeq, execErr.Error(), true)
+		return w.markFailed(persistCtx, entry.ID, entry.RunID, entry.StepSeq, execErr.Error(), true)
 	}
 
 	outBytes, _ := json.Marshal(res.Extracted)
 	doneAt := w.nowFn()
-	return w.store.WithTx(ctx, func(tx ledger.Tx) error {
-		if err := w.coord.TransitionStepTx(ctx, tx, entry.RunID, entry.StepSeq, saga.StateCommitted, outBytes); err != nil {
+	return w.store.WithTx(persistCtx, func(tx ledger.Tx) error {
+		if err := w.coord.TransitionStepTx(persistCtx, tx, entry.RunID, entry.StepSeq, saga.StateCommitted, outBytes); err != nil {
 			return err
 		}
-		return tx.UpdateOutboxStatus(ctx, entry.ID, "DISPATCHED", doneAt)
+		return tx.UpdateOutboxStatus(persistCtx, entry.ID, "DISPATCHED", doneAt)
 	})
 }
 
