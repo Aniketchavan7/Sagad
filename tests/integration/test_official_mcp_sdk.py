@@ -29,7 +29,7 @@ async def run_check(url: str, token: str) -> None:
                 res1 = await session.call_tool(
                     "stripe.customer_balance.credit",
                     {
-                        "customer_id": "cus_mcp_sdk",
+                        "customer_id": "cus_McpSdk1",
                         "amount_cents": 2500,
                         "currency": "usd",
                         "reason": "MCP SDK e2e step 1",
@@ -43,7 +43,7 @@ async def run_check(url: str, token: str) -> None:
                 res2 = await session.call_tool(
                     "stripe.customer_balance.credit",
                     {
-                        "customer_id": "cus_mcp_sdk",
+                        "customer_id": "cus_McpSdk1",
                         "amount_cents": 1500,
                         "currency": "usd",
                         "reason": "MCP SDK e2e step 2",
