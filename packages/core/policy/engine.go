@@ -107,34 +107,54 @@ func (e *Engine) Evaluate(req EvalRequest) EvalDecision {
 		defaultReason = "delayed_recall action held in transactional outbox"
 	}
 
+	// Non-downgrade invariant: evaluate ALL matching rules so DENY always wins
+	// and highest safety rank governs even when a broader ALLOW appears earlier.
+	bestAction := minAction
+	bestRuleID := defaultRuleID
+	bestReason := defaultReason
+	matchedAny := false
+
+	var limits []CumulativeLimit
 	for _, rule := range e.cfg.Rules {
 		if !ruleMatches(rule, req, rev) {
 			continue
 		}
-		// Non-downgrade invariant: DENY always wins; custom rules can never
-		// lower safety below the manifest's minimum required action.
-		action := rule.Action
-		ruleID := rule.ID
-		reason := rule.Reason
-		if action != ActionDeny && actionRank(action) < actionRank(minAction) {
-			action = minAction
-			reason = defaultReason + " (non-downgrade enforced over rule " + rule.ID + ")"
+		if rule.CumulativeLimit != nil {
+			limits = append(limits, *rule.CumulativeLimit)
 		}
-		return EvalDecision{
-			Action:        action,
-			RuleID:        ruleID,
-			Reason:        reason,
-			Reversibility: rev,
-			Manifest:      manifest,
+		if !matchedAny {
+			matchedAny = true
+			action := rule.Action
+			reason := rule.Reason
+			if action != ActionDeny && actionRank(action) < actionRank(minAction) {
+				action = minAction
+				reason = defaultReason + " (non-downgrade enforced over rule " + rule.ID + ")"
+			}
+			bestAction = action
+			bestRuleID = rule.ID
+			bestReason = reason
+			if bestAction == ActionDeny {
+				break
+			}
+			continue
+		}
+		if actionRank(rule.Action) > actionRank(bestAction) {
+			bestAction = rule.Action
+			bestRuleID = rule.ID
+			bestReason = rule.Reason
+			if bestAction == ActionDeny {
+				break
+			}
 		}
 	}
 
 	return EvalDecision{
-		Action:        minAction,
-		RuleID:        defaultRuleID,
-		Reason:        defaultReason,
-		Reversibility: rev,
-		Manifest:      manifest,
+		Action:           bestAction,
+		RuleID:           bestRuleID,
+		Reason:           bestReason,
+		Reversibility:    rev,
+		Manifest:         manifest,
+		CumulativeLimits: limits,
 	}
 }
 

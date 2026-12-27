@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -74,8 +75,28 @@ func validateConfig(cfg *Config) error {
 		if strings.TrimSpace(r.Tool) == "" {
 			return fmt.Errorf("policy: rule %q missing tool pattern", r.ID)
 		}
+		if _, err := path.Match(r.Tool, ""); err != nil {
+			return fmt.Errorf("policy: rule %q has invalid tool glob %q: %w", r.ID, r.Tool, err)
+		}
 		if !validActions[r.Action] {
 			return fmt.Errorf("policy: rule %q has invalid action %q", r.ID, r.Action)
+		}
+		if cl := r.CumulativeLimit; cl != nil {
+			if strings.TrimSpace(cl.Field) == "" {
+				return fmt.Errorf("policy: rule %q cumulativeLimit missing field", r.ID)
+			}
+			if cl.MaxTotal <= 0 {
+				return fmt.Errorf("policy: rule %q cumulativeLimit maxTotal must be > 0", r.ID)
+			}
+			if cl.Scope != "run" && cl.Scope != "entity" {
+				return fmt.Errorf("policy: rule %q cumulativeLimit scope must be \"run\" or \"entity\", got %q", r.ID, cl.Scope)
+			}
+			if cl.Scope == "entity" && strings.TrimSpace(cl.GroupByField) == "" {
+				return fmt.Errorf("policy: rule %q cumulativeLimit scope=\"entity\" requires groupByField", r.ID)
+			}
+			if cl.Action != ActionGateApproval && cl.Action != ActionDeny {
+				return fmt.Errorf("policy: rule %q cumulativeLimit action must be GATE_APPROVAL or DENY, got %q", r.ID, cl.Action)
+			}
 		}
 		for _, p := range r.When {
 			if strings.TrimSpace(p.Field) == "" {

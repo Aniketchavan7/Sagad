@@ -6,6 +6,7 @@ import base64
 import contextvars
 import json
 import os
+import ssl
 import urllib.error
 import urllib.request
 import uuid
@@ -16,9 +17,14 @@ from typing import Any, Iterator
 from .errors import (
     AuthenticationError,
     AwaitingGateError,
+    DriverMisconfiguredError,
+    ExecutionFailedError,
     HeaderMismatchError,
     LedgerUnavailableError,
+    OutcomeUnknownError,
     PolicyDeniedError,
+    RunFencedError,
+    RunOwnerMismatchError,
     SagadError,
 )
 
@@ -63,6 +69,7 @@ class SagadClient:
         gateway_url: str,
         agent_token: str | None = None,
         timeout_sec: float = 30.0,
+        ca_cert: str | None = None,
     ) -> None:
         base = gateway_url.rstrip("/")
         if base.endswith("/mcp"):
@@ -71,6 +78,10 @@ class SagadClient:
             self._endpoint = f"{base}/mcp"
         self._agent_token = agent_token if agent_token is not None else os.environ.get("SAGAD_AGENT_TOKEN")
         self._timeout_sec = timeout_sec
+        effective_ca = ca_cert if ca_cert is not None else os.environ.get("SAGAD_CA_CERT")
+        self._ssl_ctx: ssl.SSLContext | None = (
+            ssl.create_default_context(cafile=effective_ca) if effective_ca else None
+        )
         self._req_id = 0
 
     @contextmanager
@@ -98,19 +109,30 @@ class SagadClient:
         name: str,
         arguments: dict[str, Any],
         run_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> ToolResult:
         """Calls MCP 2026-07-28 tools/call and maps fail-closed errors to typed exceptions."""
         effective_run_id = run_id or _active_run_id.get()
-        params: dict[str, Any] = {"name": name, "arguments": arguments}
+        call_key = idempotency_key or f"call_{uuid.uuid4().hex}"
+        meta: dict[str, Any] = {"io.sagad/callKey": call_key}
         if effective_run_id:
-            params["_meta"] = {"io.sagad/runId": effective_run_id}
-        res = self._rpc("tools/call", params, tool_name=name, run_id=effective_run_id)
+            meta["io.sagad/runId"] = effective_run_id
+        params: dict[str, Any] = {"name": name, "arguments": arguments, "_meta": meta}
+        res = self._rpc(
+            "tools/call",
+            params,
+            tool_name=name,
+            run_id=effective_run_id,
+            idempotency_key=call_key,
+        )
+        # Support both MCP CallToolResult (structuredContent) and flat payloads.
+        payload = res.get("structuredContent") if isinstance(res.get("structuredContent"), dict) else res
         return ToolResult(
-            run_id=str(res.get("run_id", effective_run_id or "")),
-            step_seq=int(res.get("step_seq", 0)),
-            state=str(res.get("state", "")),
-            extracted=dict(res.get("extracted") or {}),
-            message=str(res.get("message", "")),
+            run_id=str(payload.get("run_id", effective_run_id or "")),
+            step_seq=int(payload.get("step_seq", 0)),
+            state=str(payload.get("state", "")),
+            extracted=dict(payload.get("extracted") or {}),
+            message=str(payload.get("message", "")),
         )
 
     def _rpc(
@@ -119,6 +141,7 @@ class SagadClient:
         params: dict[str, Any] | None,
         tool_name: str | None,
         run_id: str | None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         self._req_id += 1
         envelope: dict[str, Any] = {
@@ -141,12 +164,14 @@ class SagadClient:
             headers["Authorization"] = f"Bearer {self._agent_token}"
         if run_id:
             headers["X-Sagad-Run-ID"] = run_id
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
 
         req = urllib.request.Request(self._endpoint, data=body, headers=headers, method="POST")
         raw_text = ""
         status_code = 0
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout_sec) as resp:
+            with urllib.request.urlopen(req, timeout=self._timeout_sec, context=self._ssl_ctx) as resp:
                 status_code = resp.status
                 raw_text = resp.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
@@ -215,6 +240,16 @@ class SagadClient:
                 reason=reason,
                 data=data,
             )
+        if code == -32004:
+            raise RunFencedError(msg, code=code, data=data)
+        if code == -32005:
+            raise RunOwnerMismatchError(msg, code=code, data=data)
+        if code == -32006:
+            raise DriverMisconfiguredError(msg, code=code, data=data)
+        if code == -32007:
+            raise ExecutionFailedError(msg, code=code, data=data)
+        if code == -32008:
+            raise OutcomeUnknownError(msg, code=code, data=data)
         if code == -32020:
             raise HeaderMismatchError(msg, code=code, data=data)
         raise SagadError(msg, code=code, data=data)

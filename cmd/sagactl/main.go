@@ -19,6 +19,7 @@ import (
 	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
 	"github.com/ArulSrivastva/Sagad/packages/core/policy"
 	"github.com/ArulSrivastva/Sagad/packages/core/registry"
+	"github.com/ArulSrivastva/Sagad/packages/core/runner"
 	"github.com/ArulSrivastva/Sagad/packages/core/sim"
 	"github.com/spf13/cobra"
 )
@@ -56,6 +57,7 @@ func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
 
 	root.AddCommand(newValidateCmd())
 	root.AddCommand(newVerifyCmd())
+	root.AddCommand(newDraftCmd())
 	root.AddCommand(newAddCmd())
 	root.AddCommand(newPlanCmd())
 	root.AddCommand(newFuzzCmd())
@@ -71,7 +73,7 @@ func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
 }
 
 func newValidateCmd() *cobra.Command {
-	var asJSON bool
+	var asJSON, strict bool
 	cmd := &cobra.Command{
 		Use:   "validate <path...>",
 		Short: "Validate OCS v0.1 YAML manifests against schema and static security lints",
@@ -96,7 +98,16 @@ func newValidateCmd() *cobra.Command {
 
 			var allErrs []ocs.ValidationError
 			for _, f := range files {
-				_, errs := ocs.ValidateFile(f)
+				m, errs := ocs.ValidateFile(f)
+				if strict && len(errs) == 0 && m != nil && m.Spec.Reversibility != ocs.ReversibilityReadOnly {
+					if vErr := ocs.CheckManifestVerified(m); vErr != nil {
+						errs = append(errs, ocs.ValidationError{
+							File:    f,
+							Code:    "UNVERIFIED_MANIFEST",
+							Message: vErr.Error(),
+						})
+					}
+				}
 				if len(errs) > 0 {
 					allErrs = append(allErrs, errs...)
 					if !asJSON {
@@ -124,6 +135,7 @@ func newValidateCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON validation report")
+	cmd.Flags().BoolVar(&strict, "strict", false, "Fail if any non-read-only manifest is unverified or modified after stamping")
 	return cmd
 }
 
@@ -153,7 +165,7 @@ func newAddCmd() *cobra.Command {
 
 func newPlanCmd() *cobra.Command {
 	var tracePath, manifestsDir, seedPath, dbPath, policyPath, keyEnv, keyFile string
-	var asJSON bool
+	var asJSON, livePreflight, allowPrivate bool
 	cmd := &cobra.Command{
 		Use:   "plan",
 		Short: "Simulate an agent JSONL trace against an in-memory Copy-on-Write overlay",
@@ -210,6 +222,17 @@ func newPlanCmd() *cobra.Command {
 				return err
 			}
 			eng.WithPolicyEngine(pe).WithAuditRecorder(rec)
+			if livePreflight {
+				compRunner := runner.NewRunner(runner.EnvSecretProvider{})
+				compRunner.RegisterDriver(ocs.DriverHTTP, runner.NewHTTPDriver(runner.HTTPDriverConfig{AllowPrivateNetwork: allowPrivate}))
+				compRunner.RegisterDriver(ocs.DriverMCP, runner.NewMCPDriver(runner.HTTPDriverConfig{AllowPrivateNetwork: allowPrivate}))
+				pgDriver := runner.NewPostgresDriverManager()
+				defer pgDriver.Close()
+				compRunner.RegisterDriver(ocs.DriverPostgres, pgDriver)
+				if err := eng.SeedFromLivePreflight(ctx, compRunner, trace); err != nil {
+					return err
+				}
+			}
 
 			report, err := eng.RunPlan(ctx, "shadow_plan", trace)
 			if err != nil {
@@ -231,6 +254,8 @@ func newPlanCmd() *cobra.Command {
 	cmd.Flags().StringVar(&policyPath, "policy", "", "Optional sagad.policy.yaml file")
 	cmd.Flags().StringVar(&keyEnv, "signing-key-env", "SAGAD_AUDIT_KEY", "Environment variable containing the >=32-byte HMAC signing key")
 	cmd.Flags().StringVar(&keyFile, "signing-key-file", "", "File containing the >=32-byte HMAC signing key")
+	cmd.Flags().BoolVar(&livePreflight, "live-preflight", false, "Query real read-only preflight endpoints to seed before-states (never runs forward/compensate)")
+	cmd.Flags().BoolVar(&allowPrivate, "allow-private-network", false, "Allow private/loopback preflight URLs when using --live-preflight (local dev/tests only)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON plan report")
 	_ = cmd.MarkFlagRequired("trace")
 	_ = cmd.MarkFlagRequired("manifests")
@@ -310,7 +335,7 @@ func newAuditCmd() *cobra.Command {
 }
 
 func newAuditVerifyCmd() *cobra.Command {
-	var dbPath, keyEnv, keyFile string
+	var dbPath, keyEnv, keyFile, expectedHeadHash, anchorFile string
 	var flags adminConnFlags
 	cmd := &cobra.Command{
 		Use:   "verify <run_id>",
@@ -333,6 +358,10 @@ func newAuditVerifyCmd() *cobra.Command {
 				resp, err := client.VerifyAudit(rCtx, &gateway.VerifyAuditRequest{RunID: args[0]})
 				if err != nil {
 					return err
+				}
+				if resp.Valid && expectedHeadHash != "" && resp.HeadHash != expectedHeadHash {
+					resp.Valid = false
+					resp.FailureReason = fmt.Sprintf("head hash %s != expected %s", resp.HeadHash, expectedHeadHash)
 				}
 				if flags.asJSON {
 					_ = writeJSON(cmd.OutOrStdout(), resp)
@@ -361,6 +390,24 @@ func newAuditVerifyCmd() *cobra.Command {
 			defer cleanup()
 
 			vr, err := audit.VerifyRun(ctx, store, key, args[0])
+			if err == nil && vr.Valid && expectedHeadHash != "" && vr.HeadHash != expectedHeadHash {
+				vr.Valid = false
+				vr.FailureReason = fmt.Sprintf("head hash %s != expected %s", vr.HeadHash, expectedHeadHash)
+			}
+			if err == nil && vr.Valid && anchorFile != "" {
+				cps, loadErr := audit.LoadAnchorCheckpoints(anchorFile, args[0])
+				if loadErr != nil {
+					return loadErr
+				}
+				if len(cps) == 0 {
+					return fmt.Errorf("audit: no anchor checkpoint found for run %s in %s", args[0], anchorFile)
+				}
+				latest := cps[len(cps)-1]
+				if anchorErr := audit.VerifyAgainstAnchor(key, vr, latest); anchorErr != nil {
+					vr.Valid = false
+					vr.FailureReason = anchorErr.Error()
+				}
+			}
 			if flags.asJSON && vr != nil {
 				_ = writeJSON(cmd.OutOrStdout(), vr)
 			}
@@ -375,7 +422,7 @@ func newAuditVerifyCmd() *cobra.Command {
 				}
 			}
 			if !vr.Valid {
-				return fmt.Errorf("audit verification failed at seq %d", vr.FirstBrokenSeq)
+				return fmt.Errorf("audit verification failed at seq %d (%s)", vr.FirstBrokenSeq, vr.FailureReason)
 			}
 			return nil
 		},
@@ -383,6 +430,8 @@ func newAuditVerifyCmd() *cobra.Command {
 	cmd.Flags().StringVar(&dbPath, "db", "", "SQLite ledger path or postgres:// DSN (offline mode)")
 	cmd.Flags().StringVar(&keyEnv, "signing-key-env", "SAGAD_AUDIT_KEY", "Environment variable containing the >=32-byte HMAC signing key")
 	cmd.Flags().StringVar(&keyFile, "signing-key-file", "", "File containing the >=32-byte HMAC signing key")
+	cmd.Flags().StringVar(&expectedHeadHash, "expected-head-hash", "", "Fail if verified head hash does not match this expected hex digest")
+	cmd.Flags().StringVar(&anchorFile, "anchor-file", "", "Off-server JSONL audit anchor file to detect ledger truncation or forking")
 	flags.bind(cmd)
 	return cmd
 }
