@@ -46,7 +46,7 @@ type Worker struct {
 // NewWorker constructs an outbox Worker with safe defaults.
 func NewWorker(cfg Config, store ledger.LedgerStore, coord *saga.Coordinator, r *runner.Runner, manifests map[string]*ocs.Manifest) *Worker {
 	if cfg.WorkerID == "" {
-		cfg.WorkerID = "outbox-worker-1"
+		cfg.WorkerID = "outbox-" + time.Now().UTC().Format("150405.000000000")
 	}
 	if cfg.Tick <= 0 {
 		cfg.Tick = defaultTick

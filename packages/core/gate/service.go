@@ -56,6 +56,9 @@ func gateSSRFControl(_, address string, _ syscall.RawConn) error {
 // ErrConflict is returned when approving or rejecting a step not in AWAITING_GATE.
 var ErrConflict = errors.New("gate: step is not awaiting approval")
 
+// ErrGateExpired is returned when approving a step whose gate_expires_at has passed.
+var ErrGateExpired = errors.New("gate: approval window expired")
+
 // Config configures the durable commit gate service.
 type Config struct {
 	WebhookURL          string
@@ -134,6 +137,17 @@ func (s *Service) ApproveStep(ctx context.Context, runID string, stepSeq int, op
 		}
 		if saga.StepState(step.State) != saga.StateAwaitingGate {
 			return fmt.Errorf("%w: %s:%d is in state %s", ErrConflict, runID, stepSeq, step.State)
+		}
+		if step.GateExpiresAt != nil && s.nowFn().After(*step.GateExpiresAt) {
+			expPayload, _ := json.Marshal(map[string]any{
+				"operator_id": operatorID,
+				"reason":      "gate_timeout_expired",
+				"decision":    "reject",
+			})
+			if err := s.coord.TransitionStepTx(ctx, tx, runID, stepSeq, saga.StateRejected, expPayload); err != nil {
+				return err
+			}
+			return ErrGateExpired
 		}
 		return s.coord.TransitionStepTx(ctx, tx, runID, stepSeq, saga.StateExecuting, payload)
 	}); err != nil {

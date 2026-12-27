@@ -1,0 +1,70 @@
+"""End-to-end integration test using the official MCP Python SDK against live sagad."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+
+import httpx
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
+
+
+async def run_check(url: str, token: str) -> None:
+    headers = {"Authorization": f"Bearer {token}"}
+    async with streamablehttp_client(url, headers=headers) as (read, write, _):
+        async with ClientSession(read, write) as session:
+            init = await session.initialize()
+            assert init.serverInfo.name == "sagad", f"unexpected serverInfo: {init.serverInfo}"
+
+            tools_resp = await session.list_tools()
+            tool_names = [t.name for t in tools_resp.tools]
+            assert len(tool_names) >= 1, f"expected at least 1 tool, got {tool_names}"
+
+            # Multi-step sequence in a single session should share one run_id.
+            res1 = await session.call_tool(
+                "stripe.customer_balance.credit",
+                {
+                    "customer_id": "cus_mcp_sdk",
+                    "amount_cents": 2500,
+                    "currency": "usd",
+                    "reason": "MCP SDK e2e step 1",
+                },
+            )
+            assert not res1.isError, f"step 1 returned isError=True: {res1}"
+            text1 = json.loads(res1.content[0].text)
+            run1 = text1.get("run_id")
+            assert run1, f"missing run_id in {text1}"
+
+            res2 = await session.call_tool(
+                "stripe.customer_balance.credit",
+                {
+                    "customer_id": "cus_mcp_sdk",
+                    "amount_cents": 1500,
+                    "currency": "usd",
+                    "reason": "MCP SDK e2e step 2",
+                },
+            )
+            assert not res2.isError, f"step 2 returned isError=True: {res2}"
+            text2 = json.loads(res2.content[0].text)
+            assert text2.get("run_id") == run1, f"expected shared run_id {run1}, got {text2.get('run_id')}"
+            assert text2.get("step_seq", 0) > text1.get("step_seq", 0), "expected incrementing step_seq"
+
+            print(f"OK: official MCP SDK verified (run_id={run1}, steps={text1['step_seq']},{text2['step_seq']})")
+
+
+def main() -> int:
+    url = os.environ.get("SAGAD_LIVE_MCP_URL", "http://127.0.0.1:8080/mcp")
+    token = os.environ.get("SAGAD_AGENT_TOKEN", "quickstart-agent-token")
+    # Quick health check before connecting.
+    base = url.removesuffix("/mcp")
+    r = httpx.get(f"{base}/healthz", timeout=5.0)
+    r.raise_for_status()
+    asyncio.run(run_check(url, token))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

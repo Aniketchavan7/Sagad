@@ -4,8 +4,11 @@ from .client import RunContext, SagadClient, ToolResult, encode_mcp_name
 from .errors import (
     AwaitingGateError,
     AuthenticationError,
+    DriverMisconfiguredError,
+    ExecutionFailedError,
     HeaderMismatchError,
     LedgerUnavailableError,
+    OutcomeUnknownError,
     PolicyDeniedError,
     RunFencedError,
     RunOwnerMismatchError,
@@ -23,6 +26,9 @@ __all__ = [
     "AwaitingGateError",
     "RunFencedError",
     "RunOwnerMismatchError",
+    "DriverMisconfiguredError",
+    "ExecutionFailedError",
+    "OutcomeUnknownError",
     "HeaderMismatchError",
     "AuthenticationError",
 ]
