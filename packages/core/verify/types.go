@@ -33,9 +33,10 @@ const (
 type PhaseStatus string
 
 const (
-	StatusPass PhaseStatus = "PASS"
-	StatusFail PhaseStatus = "FAIL"
-	StatusSkip PhaseStatus = "SKIP"
+	StatusPass       PhaseStatus = "PASS"
+	StatusFail       PhaseStatus = "FAIL"
+	StatusSkip       PhaseStatus = "SKIP"
+	StatusUnverified PhaseStatus = "UNVERIFIED"
 )
 
 // PhaseResult captures timing, status, and diagnostic evidence for one phase.
@@ -56,6 +57,7 @@ type Report struct {
 	Passed     int           `json:"passed"`
 	Failed     int           `json:"failed"`
 	Skipped    int           `json:"skipped"`
+	Unverified int           `json:"unverified,omitempty"`
 	AllPassed  bool          `json:"all_passed"`
 	DurationMs int64         `json:"duration_ms"`
 }
@@ -64,6 +66,7 @@ func (r *Report) finalize() {
 	r.Passed = 0
 	r.Failed = 0
 	r.Skipped = 0
+	r.Unverified = 0
 	var total int64
 	for _, p := range r.Phases {
 		total += p.DurationMs
@@ -74,10 +77,12 @@ func (r *Report) finalize() {
 			r.Failed++
 		case StatusSkip:
 			r.Skipped++
+		case StatusUnverified:
+			r.Unverified++
 		}
 	}
 	r.DurationMs = total
-	r.AllPassed = r.Failed == 0
+	r.AllPassed = r.Failed == 0 && r.Unverified == 0
 }
 
 // FormatTable renders a human-readable terminal scorecard.
@@ -88,7 +93,7 @@ func (r *Report) FormatTable() string {
 	for _, p := range r.Phases {
 		fmt.Fprintf(&b, "%-32s %-6s %6dms  %s\n", p.Phase, p.Status, p.DurationMs, p.Detail)
 	}
-	fmt.Fprintf(&b, "Summary: %d passed, %d failed, %d skipped (%dms)\n", r.Passed, r.Failed, r.Skipped, r.DurationMs)
+	fmt.Fprintf(&b, "Summary: %d passed, %d failed, %d unverified, %d skipped (%dms)\n", r.Passed, r.Failed, r.Unverified, r.Skipped, r.DurationMs)
 	return b.String()
 }
 
@@ -159,7 +164,7 @@ func (r *Report) FormatJUnit() ([]byte, error) {
 			Time:      fmt.Sprintf("%.3f", float64(p.DurationMs)/1000.0),
 		}
 		switch p.Status {
-		case StatusFail:
+		case StatusFail, StatusUnverified:
 			tc.Failure = &junitFailure{Message: p.Detail, Body: p.Detail}
 		case StatusSkip:
 			tc.Skipped = &junitSkipped{Message: p.Detail}

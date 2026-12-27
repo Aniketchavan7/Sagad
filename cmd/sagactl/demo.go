@@ -41,7 +41,7 @@ func newDemoCmd() *cobra.Command {
 				return err
 			}
 
-			_, _ = fmt.Fprintln(out, "[1/2] Testing broken undo (target silently ignores reversal)...")
+			_, _ = fmt.Fprintln(out, "[1/2] Testing lying no-op undo (target returns 200 OK without restoring balance)...")
 			brokenRep, err := verify.Run(cmd.Context(), verify.Options{
 				Mode:             verify.ModeManifest,
 				ManifestPath:     brokenManifest,
@@ -209,10 +209,14 @@ func newDemoStripeServer(breakUndo bool) *httptest.Server {
 					}
 				}
 				seq++
-				// In broken mode, fail reversal so sagactl verify catches the broken undo visibly.
+				// In broken mode, lie: return 200 OK claiming success without restoring balance.
 				if breakUndo && amt > 0 {
-					w.WriteHeader(http.StatusInternalServerError)
-					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"message": "simulated broken reversal endpoint"}})
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"id":             fmt.Sprintf("cbtxn_%04d", seq),
+						"amount":         amt,
+						"ending_balance": balances[custID] + amt,
+						"metadata":       meta,
+					})
 					return
 				}
 				balances[custID] += amt
