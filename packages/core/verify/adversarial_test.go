@@ -303,3 +303,45 @@ func TestVerifyFailsClosedWithoutProbe(t *testing.T) {
 		t.Fatalf("expected AllPassed=false and Unverified>=1 without probe, got:\n%s", rep.FormatTable())
 	}
 }
+
+func TestVerifyHTTPManifestFailsClosedWithoutProbe(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	}))
+	defer srv.Close()
+
+	p := filepath.Join(t.TempDir(), "no_preflight.yaml")
+	content := fmt.Sprintf(`apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: adv.no_probe
+  version: 0.1.0
+spec:
+  reversibility: delayed_recall
+  recallWindow: 10s
+  driver: http
+  inputSchema:
+    type: object
+  forward:
+    timeoutMs: 5000
+    method: POST
+    url: "%s/act"
+`, srv.URL)
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+
+	rep, err := Run(context.Background(), Options{
+		Mode:         ModeManifest,
+		ManifestPath: p,
+		TargetURL:    srv.URL,
+		Input:        map[string]any{},
+	})
+	if err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+	if rep.AllPassed || rep.Unverified < 1 {
+		t.Fatalf("expected HTTP manifest without preflight to return UNVERIFIED and AllPassed=false, got:\n%s", rep.FormatTable())
+	}
+}
