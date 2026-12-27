@@ -18,7 +18,8 @@ async def run_check(url: str, token: str) -> None:
         async with streamable_http_client(url, http_client=http_client) as (read, write):
             async with ClientSession(read, write) as session:
                 init = await session.initialize()
-                assert init.serverInfo.name == "sagad", f"unexpected serverInfo: {init.serverInfo}"
+                server_info = getattr(init, "server_info", None) or getattr(init, "serverInfo", None)
+                assert server_info is not None and server_info.name == "sagad", f"unexpected serverInfo: {server_info}"
 
                 tools_resp = await session.list_tools()
                 tool_names = [t.name for t in tools_resp.tools]
@@ -34,7 +35,7 @@ async def run_check(url: str, token: str) -> None:
                         "reason": "MCP SDK e2e step 1",
                     },
                 )
-                assert not res1.isError, f"step 1 returned isError=True: {res1}"
+                assert not getattr(res1, "is_error", getattr(res1, "isError", False)), f"step 1 returned error: {res1}"
                 text1 = json.loads(res1.content[0].text)
                 run1 = text1.get("run_id")
                 assert run1, f"missing run_id in {text1}"
@@ -48,7 +49,7 @@ async def run_check(url: str, token: str) -> None:
                         "reason": "MCP SDK e2e step 2",
                     },
                 )
-                assert not res2.isError, f"step 2 returned isError=True: {res2}"
+                assert not getattr(res2, "is_error", getattr(res2, "isError", False)), f"step 2 returned error: {res2}"
                 text2 = json.loads(res2.content[0].text)
                 assert text2.get("run_id") == run1, f"expected shared run_id {run1}, got {text2.get('run_id')}"
                 assert text2.get("step_seq", 0) > text1.get("step_seq", 0), "expected incrementing step_seq"
