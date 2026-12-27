@@ -52,7 +52,7 @@ Summary: 5 passed, 0 failed, 1 skipped (194ms)
 ## Add to GitHub Actions in 5 Lines
 
 ```yaml
-- uses: ArulSrivastva/Sagad@v0.1.1
+- uses: ArulSrivastva/Sagad@v0.1.2
   with:
     manifests: compensators/
     verify-manifest: compensators/stripe/customer_balance_credit.yaml
