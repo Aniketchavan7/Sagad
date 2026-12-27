@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 
@@ -25,7 +26,7 @@ import (
 )
 
 // Version is overridden at link time via -ldflags "-X main.Version=...".
-var Version = "v0.1.0-alpha"
+var Version = "dev"
 
 type validateReport struct {
 	FilesChecked int                   `json:"files_checked"`
@@ -34,7 +35,15 @@ type validateReport struct {
 }
 
 func versionString() string {
-	return fmt.Sprintf("sagactl %s", Version)
+	v := Version
+	if v == "" || v == "dev" {
+		if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+			v = bi.Main.Version
+		} else {
+			v = "dev"
+		}
+	}
+	return fmt.Sprintf("sagactl %s", v)
 }
 
 func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
@@ -57,6 +66,7 @@ func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
 
 	root.AddCommand(newValidateCmd())
 	root.AddCommand(newVerifyCmd())
+	root.AddCommand(newDemoCmd())
 	root.AddCommand(newDraftCmd())
 	root.AddCommand(newAddCmd())
 	root.AddCommand(newPlanCmd())

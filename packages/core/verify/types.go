@@ -4,6 +4,7 @@ package verify
 
 import (
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"strings"
 )
@@ -108,4 +109,66 @@ func (r *Report) FormatMarkdown() string {
 	}
 	fmt.Fprintf(&b, "\n**Summary:** %d passed, %d failed, %d skipped (%dms)\n", r.Passed, r.Failed, r.Skipped, r.DurationMs)
 	return b.String()
+}
+
+type junitTestSuites struct {
+	XMLName xml.Name         `xml:"testsuites"`
+	Suites  []junitTestSuite `xml:"testsuite"`
+}
+
+type junitTestSuite struct {
+	Name     string          `xml:"name,attr"`
+	Tests    int             `xml:"tests,attr"`
+	Failures int             `xml:"failures,attr"`
+	Skipped  int             `xml:"skipped,attr"`
+	Time     string          `xml:"time,attr"`
+	Cases    []junitTestCase `xml:"testcase"`
+}
+
+type junitTestCase struct {
+	Name      string        `xml:"name,attr"`
+	ClassName string        `xml:"classname,attr"`
+	Time      string        `xml:"time,attr"`
+	Failure   *junitFailure `xml:"failure,omitempty"`
+	Skipped   *junitSkipped `xml:"skipped,omitempty"`
+}
+
+type junitFailure struct {
+	Message string `xml:"message,attr"`
+	Body    string `xml:",chardata"`
+}
+
+type junitSkipped struct {
+	Message string `xml:"message,attr,omitempty"`
+}
+
+// FormatJUnit renders a JUnit XML report consumable by GitHub Actions, GitLab, and Buildkite.
+func (r *Report) FormatJUnit() ([]byte, error) {
+	suite := junitTestSuite{
+		Name:     fmt.Sprintf("sagad.verify.%s", r.ToolName),
+		Tests:    len(r.Phases),
+		Failures: r.Failed,
+		Skipped:  r.Skipped,
+		Time:     fmt.Sprintf("%.3f", float64(r.DurationMs)/1000.0),
+		Cases:    make([]junitTestCase, 0, len(r.Phases)),
+	}
+	for _, p := range r.Phases {
+		tc := junitTestCase{
+			Name:      string(p.Phase),
+			ClassName: r.ToolName,
+			Time:      fmt.Sprintf("%.3f", float64(p.DurationMs)/1000.0),
+		}
+		switch p.Status {
+		case StatusFail:
+			tc.Failure = &junitFailure{Message: p.Detail, Body: p.Detail}
+		case StatusSkip:
+			tc.Skipped = &junitSkipped{Message: p.Detail}
+		}
+		suite.Cases = append(suite.Cases, tc)
+	}
+	out, err := xml.MarshalIndent(junitTestSuites{Suites: []junitTestSuite{suite}}, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(xml.Header), out...), nil
 }
