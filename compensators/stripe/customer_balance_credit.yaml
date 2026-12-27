@@ -70,6 +70,10 @@ spec:
   driftCheck:
     mode: strict_cas
     expression: "current.reversed == forward.expected_reversed"
+  reversibilityGuard:
+    condition: "current.invoice_finalized != true"
+    onViolation: route_dlq
+    reason: "Balance credit already consumed by a finalized invoice"
   audit:
     redactFields: ["$.headers.Authorization"]
     retentionClass: financial

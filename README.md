@@ -258,3 +258,32 @@ Contributions are welcome, especially new **OCS v0.1 compensator manifests** und
 The Sagad core engine (`cmd/`, `packages/core/`, `schemas/`, `compensators/`, `proto/`, and `sdks/`) is licensed under the **Apache License 2.0** (see [`LICENSE`](LICENSE)).
 
 Commercial governance modules under `packages/ee/` (multi-tenant approval Control Room UI, SAML/SCIM, managed compliance vaults, and enterprise connector packs) are licensed separately. Core has zero dependencies on commercial code—enforced automatically in CI via `make check-boundary`.
+
+## Contract Fault Verification (`sagactl verify`)
+
+Run the deterministic 6-phase fault-injection contract verifier against a sandbox before trusting an undo path in production:
+
+```bash
+# OCS manifest mode
+sagactl verify --manifest compensators/stripe/customer_balance_credit.yaml --input sample.json --target-url http://127.0.0.1:9999
+
+# Standalone upstream MCP tool-pair mode
+sagactl verify --mcp-url http://127.0.0.1:8080/mcp --action-tool create_credit --undo-tool reverse_credit --probe-tool get_credit --input sample.json
+
+# Machine-readable outputs for CI
+sagactl verify --manifest compensators/stripe/refund_create.yaml --input sample.json --json
+sagactl verify --manifest compensators/stripe/refund_create.yaml --input sample.json --markdown
+```
+
+Exit codes: `0` (all applicable phases passed), `2` (safety invariant failed), `1` (CLI/config/transport error).
+
+### Reusable GitHub Action
+
+```yaml
+- uses: ArulSrivastva/Sagad@master
+  with:
+    manifests: compensators/
+    verify-manifest: compensators/stripe/customer_balance_credit.yaml
+    input-file: sample.json
+    target-url: http://127.0.0.1:9999
+```

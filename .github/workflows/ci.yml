@@ -76,3 +76,34 @@ jobs:
         env:
           PYTHONPATH: sdks/python/src
         run: python -m unittest discover -s sdks/python/tests -v
+
+  test-verify-harness:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: sagad
+          POSTGRES_PASSWORD: sagad_ci_password
+          POSTGRES_DB: sagad_verify_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SAGAD_TEST_POSTGRES_DSN: postgres://sagad:sagad_ci_password@127.0.0.1:5432/sagad_verify_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run sagactl verify harness tests
+        run: go test -race -count=1 -v ./packages/core/verify/...
+      - name: Smoke test sagactl verify CLI on irreversible manifest
+        run: |
+          go build -o /tmp/sagactl ./cmd/sagactl
+          echo '{"charge_id":"ch_4401","amount_cents":120000,"reason":"requested_by_customer"}' > /tmp/refund_input.json
+          /tmp/sagactl verify --manifest compensators/stripe/refund_create.yaml --input /tmp/refund_input.json --markdown

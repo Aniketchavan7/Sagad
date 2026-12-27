@@ -64,6 +64,16 @@
             "expression": { "type": "string" }
           }
         },
+        "reversibilityGuard": {
+          "type": "object",
+          "required": ["condition", "onViolation"],
+          "additionalProperties": false,
+          "properties": {
+            "condition": { "type": "string", "minLength": 1 },
+            "onViolation": { "enum": ["escalate_gate", "route_dlq"] },
+            "reason": { "type": "string" }
+          }
+        },
         "audit": {
           "type": "object",
           "additionalProperties": false,
