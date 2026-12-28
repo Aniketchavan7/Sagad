@@ -254,7 +254,8 @@ def _rollback_sync_stack(stack: _UndoStack, cause: BaseException | None = None) 
     has_unknown = False
 
     for step in reversed(stack.steps):
-        if step.status in ("IN_FLIGHT", "UNCERTAIN_AFTER_ERROR"):
+        uncertain = step.status in ("IN_FLIGHT", "UNCERTAIN_AFTER_ERROR")
+        if uncertain:
             if step.probe_fn is not None:
                 try:
                     p_args, p_kwargs = _prepare_callback_call(
@@ -266,6 +267,7 @@ def _rollback_sync_stack(stack: _UndoStack, cause: BaseException | None = None) 
                     _record_uncertain_probe_failure(step, probe_exc, failed_undos, residual_diffs, instructions)
                     continue
                 if cur_state == step.pre_state:
+                    step.status = "CONFIRMED_UNCOMMITTED"
                     undone.append(f"{step.step_name} (verified unchanged)")
                     continue
             elif not step.revert_on_uncertain:
@@ -304,6 +306,8 @@ def _rollback_sync_stack(stack: _UndoStack, cause: BaseException | None = None) 
                     if step.on_leftover:
                         instructions.append(step.on_leftover)
                     continue
+            if uncertain:
+                step.status = "REVERTED_AFTER_ERROR"
             undone.append(step.step_name)
         except BaseException as revert_exc:  # noqa: BLE001 - must continue unwinding earlier steps
             failed_undos.append(f"{step.step_name}: {revert_exc}")
@@ -347,7 +351,8 @@ async def _rollback_async_stack(stack: _UndoStack, cause: BaseException | None =
     has_unknown = False
 
     for step in reversed(stack.steps):
-        if step.status in ("IN_FLIGHT", "UNCERTAIN_AFTER_ERROR"):
+        uncertain = step.status in ("IN_FLIGHT", "UNCERTAIN_AFTER_ERROR")
+        if uncertain:
             if step.probe_fn is not None:
                 try:
                     p_args, p_kwargs = _prepare_callback_call(
@@ -359,6 +364,7 @@ async def _rollback_async_stack(stack: _UndoStack, cause: BaseException | None =
                     _record_uncertain_probe_failure(step, probe_exc, failed_undos, residual_diffs, instructions)
                     continue
                 if cur_state == step.pre_state:
+                    step.status = "CONFIRMED_UNCOMMITTED"
                     undone.append(f"{step.step_name} (verified unchanged)")
                     continue
             elif not step.revert_on_uncertain:
@@ -393,6 +399,8 @@ async def _rollback_async_stack(stack: _UndoStack, cause: BaseException | None =
                     if step.on_leftover:
                         instructions.append(step.on_leftover)
                     continue
+            if uncertain:
+                step.status = "REVERTED_AFTER_ERROR"
             undone.append(step.step_name)
         except BaseException as revert_exc:  # noqa: BLE001 - continue unwinding earlier steps
             failed_undos.append(f"{step.step_name}: {revert_exc}")
@@ -523,7 +531,10 @@ def undoable(
                     pre_state = await _maybe_await(probe(*p_args, **p_kwargs))
 
                 step: _RecordedStep | None = None
-                if stack is not None:
+                active_stack = stack
+                if active_stack is None and (probe is not None or revert_on_uncertain):
+                    active_stack = _UndoStack(name=step_label)
+                if active_stack is not None:
                     step = _RecordedStep(
                         step_name=step_label,
                         fn_sig=fn_sig,
@@ -538,13 +549,15 @@ def undoable(
                         call_key=call_key,
                         revert_on_uncertain=revert_on_uncertain,
                     )
-                    stack.append_step(step)
+                    active_stack.append_step(step)
 
                 try:
                     res = await fn(*args, **fwd_kwargs)
                 except BaseException as exc:
-                    if stack is not None and step is not None:
-                        stack.mark_uncertain_error(step, exc)
+                    if active_stack is not None and step is not None:
+                        active_stack.mark_uncertain_error(step, exc)
+                        if stack is None:
+                            await _rollback_async_stack(active_stack, cause=exc)
                     raise
                 if stack is not None and step is not None:
                     stack.mark_committed(step, res)
@@ -568,7 +581,10 @@ def undoable(
                 pre_state = probe(*p_args, **p_kwargs)
 
             step: _RecordedStep | None = None
-            if stack is not None:
+            active_stack = stack
+            if active_stack is None and (probe is not None or revert_on_uncertain):
+                active_stack = _UndoStack(name=step_label)
+            if active_stack is not None:
                 step = _RecordedStep(
                     step_name=step_label,
                     fn_sig=fn_sig,
@@ -583,13 +599,15 @@ def undoable(
                     call_key=call_key,
                     revert_on_uncertain=revert_on_uncertain,
                 )
-                stack.append_step(step)
+                active_stack.append_step(step)
 
             try:
                 res = fn(*args, **fwd_kwargs)
             except BaseException as exc:
-                if stack is not None and step is not None:
-                    stack.mark_uncertain_error(step, exc)
+                if active_stack is not None and step is not None:
+                    active_stack.mark_uncertain_error(step, exc)
+                    if stack is None:
+                        _rollback_sync_stack(active_stack, cause=exc)
                 raise
             if stack is not None and step is not None:
                 stack.mark_committed(step, res)

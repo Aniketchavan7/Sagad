@@ -274,6 +274,97 @@ class TestUndoableDecoratorAndRedaction(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_standalone_sync_and_async_post_write_with_probe_reverts(self) -> None:
+        sync_ledger = {"balance": 0}
+
+        def sync_probe() -> int:
+            return sync_ledger["balance"]
+
+        def sync_revert(amount: int) -> None:
+            sync_ledger["balance"] -= amount
+
+        @undoable(revert=sync_revert, probe=sync_probe)
+        def standalone_sync_credit(amount: int) -> int:
+            sync_ledger["balance"] += amount
+            raise TimeoutError("standalone sync timeout after write")
+
+        with self.assertRaises(TimeoutError):
+            standalone_sync_credit(100)
+        self.assertEqual(sync_ledger["balance"], 0)
+
+        async def _run_async() -> None:
+            async_ledger = {"balance": 0}
+
+            async def async_probe() -> int:
+                return async_ledger["balance"]
+
+            async def async_revert(amount: int) -> None:
+                async_ledger["balance"] -= amount
+
+            @undoable(revert=async_revert, probe=async_probe)
+            async def standalone_async_credit(amount: int) -> int:
+                async_ledger["balance"] += amount
+                raise TimeoutError("standalone async timeout after write")
+
+            with self.assertRaises(TimeoutError):
+                await standalone_async_credit(100)
+            self.assertEqual(async_ledger["balance"], 0)
+
+        asyncio.run(_run_async())
+
+    def test_multistep_lifo_with_second_step_timeout_and_probe_failure_redacts_secrets(self) -> None:
+        ledger = {"balance": 0, "ops": []}
+        fake_secret = "sk_" + "test_secret_probe_fail_123"
+
+        def probe_bal() -> int:
+            return ledger["balance"]
+
+        def revert_op(amount: int) -> None:
+            ledger["balance"] -= amount
+            ledger["ops"].append(f"revert:{amount}")
+
+        @undoable(revert=revert_op, probe=probe_bal)
+        def step_credit(amount: int) -> int:
+            ledger["balance"] += amount
+            ledger["ops"].append(f"credit:{amount}")
+            return ledger["balance"]
+
+        @undoable(revert=revert_op, probe=probe_bal)
+        def step_credit_then_timeout(amount: int) -> int:
+            ledger["balance"] += amount
+            ledger["ops"].append(f"credit_fail:{amount}")
+            raise TimeoutError("step 2 timed out after write")
+
+        with self.assertRaises(TimeoutError):
+            with UndoContext("multi-lifo-uncertain"):
+                step_credit(100)
+                step_credit_then_timeout(50)
+
+        self.assertEqual(ledger["balance"], 0)
+        self.assertEqual(ledger["ops"], ["credit:100", "credit_fail:50", "revert:50", "revert:100"])
+
+        # Test probe raising during recovery scrubs secrets and raises SagaRollbackError
+        rev_events: list[str] = []
+
+        def flaky_probe() -> int:
+            if rev_events:
+                raise RuntimeError(f"probe crashed with {fake_secret}")
+            rev_events.append("pre_ok")
+            return 0
+
+        @undoable(revert=revert_op, probe=flaky_probe, on_leftover=f"Check secret {fake_secret}")
+        def step_probe_raises(amount: int) -> int:
+            raise TimeoutError("boom")
+
+        with self.assertRaises(SagaRollbackError) as exc_ctx:
+            with UndoContext("probe-raises-secret"):
+                step_probe_raises(25)
+
+        rendered = exc_ctx.exception.leftovers.format_text()
+        self.assertEqual(exc_ctx.exception.leftovers.reason_code, "UNKNOWN_STATE_AFTER_ERROR")
+        self.assertNotIn(fake_secret, rendered)
+        self.assertIn("[REDACTED]", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()
