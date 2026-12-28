@@ -140,6 +140,140 @@ class TestUndoableDecoratorAndRedaction(unittest.TestCase):
         finally:
             os.unlink(bad_path)
 
+    def test_sync_post_write_exception_with_probe_reverts_mutation(self) -> None:
+        ledger = {"balance": 100}
+        reverts: list[int] = []
+
+        def probe_balance() -> int:
+            return ledger["balance"]
+
+        def revert_grant(amount: int) -> None:
+            ledger["balance"] -= amount
+            reverts.append(amount)
+
+        @undoable(revert=revert_grant, probe=probe_balance)
+        def grant_then_timeout(amount: int) -> int:
+            ledger["balance"] += amount
+            raise TimeoutError("HTTP 524 timeout after applying credit")
+
+        with self.assertRaises(TimeoutError):
+            with UndoContext("sync-post-write"):
+                grant_then_timeout(45)
+
+        self.assertEqual(reverts, [45])
+        self.assertEqual(ledger["balance"], 100)
+
+    def test_sync_pre_write_exception_with_probe_skips_revert(self) -> None:
+        ledger = {"balance": 100}
+        reverts: list[int] = []
+
+        def probe_balance() -> int:
+            return ledger["balance"]
+
+        def revert_grant(amount: int) -> None:
+            ledger["balance"] -= amount
+            reverts.append(amount)
+
+        @undoable(revert=revert_grant, probe=probe_balance)
+        def fail_before_write(amount: int) -> int:
+            raise TimeoutError("connection refused before write")
+
+        with self.assertRaises(TimeoutError):
+            with UndoContext("sync-pre-write"):
+                fail_before_write(45)
+
+        self.assertEqual(reverts, [])
+        self.assertEqual(ledger["balance"], 100)
+
+    def test_sync_post_write_exception_without_probe_emits_unknown_leftovers(self) -> None:
+        ledger = {"balance": 100}
+        events: list[str] = []
+
+        def revert_a(amount: int) -> None:
+            ledger["balance"] -= amount
+            events.append(f"revert_a:{amount}")
+
+        def revert_b(amount: int) -> None:
+            ledger["balance"] -= amount
+            events.append(f"revert_b:{amount}")
+
+        @undoable(revert=revert_a)
+        def step_a(amount: int) -> int:
+            ledger["balance"] += amount
+            return ledger["balance"]
+
+        @undoable(revert=revert_b, on_leftover="Reconcile step_b manually")
+        def step_b_timeout(amount: int) -> int:
+            ledger["balance"] += amount
+            raise TimeoutError("timeout after step_b write")
+
+        with self.assertRaises(SagaRollbackError) as ctx:
+            with UndoContext("sync-unknown-no-probe"):
+                step_a(20)
+                step_b_timeout(50)
+
+        # Earlier committed step MUST still revert cleanly; uncertain step MUST emit UNKNOWN_STATE_AFTER_ERROR.
+        self.assertEqual(events, ["revert_a:20"])
+        self.assertEqual(ledger["balance"], 150)
+        rep = ctx.exception.leftovers
+        self.assertEqual(rep.reason_code, "UNKNOWN_STATE_AFTER_ERROR")
+        self.assertIn("Reconcile step_b manually", rep.human_instructions)
+
+    def test_sync_post_write_exception_without_probe_revert_on_uncertain_opt_in(self) -> None:
+        ledger = {"balance": 100}
+
+        def revert_grant(amount: int) -> None:
+            ledger["balance"] -= amount
+
+        @undoable(revert=revert_grant, revert_on_uncertain=True)
+        def step_timeout(amount: int) -> int:
+            ledger["balance"] += amount
+            raise TimeoutError("timeout after write")
+
+        with self.assertRaises(TimeoutError):
+            with UndoContext("sync-opt-in"):
+                step_timeout(30)
+
+        self.assertEqual(ledger["balance"], 100)
+
+    def test_async_post_write_exception_with_and_without_probe(self) -> None:
+        async def _run() -> None:
+            ledger = {"balance": 100}
+            reverts: list[str] = []
+
+            async def probe_bal() -> int:
+                return ledger["balance"]
+
+            async def revert_op(amount: int) -> None:
+                ledger["balance"] -= amount
+                reverts.append(f"reverted:{amount}")
+
+            @undoable(revert=revert_op, probe=probe_bal)
+            async def async_post_write_fail(amount: int) -> int:
+                ledger["balance"] += amount
+                raise TimeoutError("async timeout after write")
+
+            with self.assertRaises(TimeoutError):
+                async with AsyncUndoContext("async-probe"):
+                    await async_post_write_fail(60)
+
+            self.assertEqual(reverts, ["reverted:60"])
+            self.assertEqual(ledger["balance"], 100)
+
+            @undoable(revert=revert_op, on_leftover="Check async balance")
+            async def async_no_probe_fail(amount: int) -> int:
+                ledger["balance"] += amount
+                raise TimeoutError("async timeout no probe")
+
+            with self.assertRaises(SagaRollbackError) as ctx:
+                async with AsyncUndoContext("async-no-probe"):
+                    await async_no_probe_fail(75)
+
+            self.assertEqual(ctx.exception.leftovers.reason_code, "UNKNOWN_STATE_AFTER_ERROR")
+            self.assertEqual(ledger["balance"], 175)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

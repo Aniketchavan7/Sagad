@@ -97,6 +97,10 @@ class _RecordedStep:
     revert_fn: Callable[..., Any]
     probe_fn: Callable[..., Any] | None
     on_leftover: str
+    status: str = "COMMITTED"
+    call_key: str = ""
+    revert_on_uncertain: bool = False
+    error_text: str = ""
 
 
 class _UndoStack:
@@ -112,10 +116,18 @@ class _UndoStack:
             return True, self.dedup_cache[k]
         return False, None
 
-    def record(self, step: _RecordedStep, call_key: str = "") -> None:
+    def append_step(self, step: _RecordedStep) -> None:
         self.steps.append(step)
-        if call_key:
-            self.dedup_cache[(step.step_name, call_key)] = step.result
+
+    def mark_committed(self, step: _RecordedStep, result: Any) -> None:
+        step.result = result
+        step.status = "COMMITTED"
+        if step.call_key:
+            self.dedup_cache[(step.step_name, step.call_key)] = result
+
+    def mark_uncertain_error(self, step: _RecordedStep, exc: BaseException) -> None:
+        step.status = "UNCERTAIN_AFTER_ERROR"
+        step.error_text = scrub_text(f"{type(exc).__name__}: {exc}")
 
 
 _current_undo_stack: contextvars.ContextVar[_UndoStack | None] = contextvars.ContextVar(
@@ -172,6 +184,63 @@ def _prepare_callback_call(
     return (), call_kwargs
 
 
+def _record_uncertain_without_probe(
+    step: _RecordedStep,
+    failed_undos: list[str],
+    residual_diffs: list[dict[str, str]],
+    instructions: list[str],
+) -> None:
+    detail = step.error_text or "raised before returning"
+    failed_undos.append(f"{step.step_name}: UNKNOWN_STATE_AFTER_ERROR ({detail})")
+    residual_diffs.append({"want": "KNOWN_STATE", "got": "UNKNOWN_STATE_AFTER_ERROR"})
+    if step.on_leftover:
+        instructions.append(step.on_leftover)
+    else:
+        instructions.append("Verify external target state manually before retrying or rolling back.")
+
+
+def _record_uncertain_probe_failure(
+    step: _RecordedStep,
+    probe_exc: BaseException,
+    failed_undos: list[str],
+    residual_diffs: list[dict[str, str]],
+    instructions: list[str],
+) -> None:
+    failed_undos.append(f"{step.step_name}: probe failed after error ({probe_exc}) -> UNKNOWN")
+    residual_diffs.append({"want": repr(scrub_any(step.pre_state)), "got": "UNKNOWN"})
+    if step.on_leftover:
+        instructions.append(step.on_leftover)
+    else:
+        instructions.append("Verify external target state manually before retrying or rolling back.")
+
+
+def _raise_if_rollback_failed(
+    stack: _UndoStack,
+    cause: BaseException | None,
+    undone: list[str],
+    failed_undos: list[str],
+    residual_diffs: list[dict[str, str]],
+    instructions: list[str],
+    has_unknown: bool,
+) -> None:
+    if not failed_undos:
+        return
+    reason_code = "UNKNOWN_STATE_AFTER_ERROR" if has_unknown else "ROLLBACK_PARTIAL_FAILURE"
+    rep = LeftoversReport(
+        target=stack.name,
+        reason_code=reason_code,
+        undone=undone,
+        failed_undos=failed_undos,
+        residual_diffs=residual_diffs,
+        human_instructions=instructions,
+    ).scrub()
+    raise SagaRollbackError(
+        f"rollback failed ({reason_code}) across {len(failed_undos)} step(s): {'; '.join(failed_undos)}",
+        leftovers=rep,
+        cause=cause,
+    ) from cause
+
+
 def _rollback_sync_stack(stack: _UndoStack, cause: BaseException | None = None) -> None:
     if stack.rolled_back or not stack.steps:
         stack.rolled_back = True
@@ -182,8 +251,28 @@ def _rollback_sync_stack(stack: _UndoStack, cause: BaseException | None = None) 
     failed_undos: list[str] = []
     residual_diffs: list[dict[str, str]] = []
     instructions: list[str] = []
+    has_unknown = False
 
     for step in reversed(stack.steps):
+        if step.status in ("IN_FLIGHT", "UNCERTAIN_AFTER_ERROR"):
+            if step.probe_fn is not None:
+                try:
+                    p_args, p_kwargs = _prepare_callback_call(
+                        step.probe_fn, step.fn_sig, step.args, step.kwargs, include_result=False
+                    )
+                    cur_state = step.probe_fn(*p_args, **p_kwargs)
+                except BaseException as probe_exc:  # noqa: BLE001
+                    has_unknown = True
+                    _record_uncertain_probe_failure(step, probe_exc, failed_undos, residual_diffs, instructions)
+                    continue
+                if cur_state == step.pre_state:
+                    undone.append(f"{step.step_name} (verified unchanged)")
+                    continue
+            elif not step.revert_on_uncertain:
+                has_unknown = True
+                _record_uncertain_without_probe(step, failed_undos, residual_diffs, instructions)
+                continue
+
         try:
             r_args, r_kwargs = _prepare_callback_call(
                 step.revert_fn,
@@ -236,20 +325,7 @@ def _rollback_sync_stack(stack: _UndoStack, cause: BaseException | None = None) 
                 except BaseException:  # noqa: BLE001
                     pass
 
-    if failed_undos:
-        rep = LeftoversReport(
-            target=stack.name,
-            reason_code="ROLLBACK_PARTIAL_FAILURE",
-            undone=undone,
-            failed_undos=failed_undos,
-            residual_diffs=residual_diffs,
-            human_instructions=instructions,
-        ).scrub()
-        raise SagaRollbackError(
-            f"rollback partially failed across {len(failed_undos)} step(s): {'; '.join(failed_undos)}",
-            leftovers=rep,
-            cause=cause,
-        ) from cause
+    _raise_if_rollback_failed(stack, cause, undone, failed_undos, residual_diffs, instructions, has_unknown)
 
 
 async def _maybe_await(val: Any) -> Any:
@@ -268,8 +344,28 @@ async def _rollback_async_stack(stack: _UndoStack, cause: BaseException | None =
     failed_undos: list[str] = []
     residual_diffs: list[dict[str, str]] = []
     instructions: list[str] = []
+    has_unknown = False
 
     for step in reversed(stack.steps):
+        if step.status in ("IN_FLIGHT", "UNCERTAIN_AFTER_ERROR"):
+            if step.probe_fn is not None:
+                try:
+                    p_args, p_kwargs = _prepare_callback_call(
+                        step.probe_fn, step.fn_sig, step.args, step.kwargs, include_result=False
+                    )
+                    cur_state = await _maybe_await(step.probe_fn(*p_args, **p_kwargs))
+                except BaseException as probe_exc:  # noqa: BLE001
+                    has_unknown = True
+                    _record_uncertain_probe_failure(step, probe_exc, failed_undos, residual_diffs, instructions)
+                    continue
+                if cur_state == step.pre_state:
+                    undone.append(f"{step.step_name} (verified unchanged)")
+                    continue
+            elif not step.revert_on_uncertain:
+                has_unknown = True
+                _record_uncertain_without_probe(step, failed_undos, residual_diffs, instructions)
+                continue
+
         try:
             r_args, r_kwargs = _prepare_callback_call(
                 step.revert_fn,
@@ -318,20 +414,7 @@ async def _rollback_async_stack(stack: _UndoStack, cause: BaseException | None =
                 except BaseException:  # noqa: BLE001
                     pass
 
-    if failed_undos:
-        rep = LeftoversReport(
-            target=stack.name,
-            reason_code="ROLLBACK_PARTIAL_FAILURE",
-            undone=undone,
-            failed_undos=failed_undos,
-            residual_diffs=residual_diffs,
-            human_instructions=instructions,
-        ).scrub()
-        raise SagaRollbackError(
-            f"rollback partially failed across {len(failed_undos)} step(s): {'; '.join(failed_undos)}",
-            leftovers=rep,
-            cause=cause,
-        ) from cause
+    _raise_if_rollback_failed(stack, cause, undone, failed_undos, residual_diffs, instructions, has_unknown)
 
 
 class UndoContext:
@@ -404,6 +487,7 @@ def undoable(
     probe: Callable[..., Any] | None = None,
     on_leftover: str = "",
     name: str = "",
+    revert_on_uncertain: bool = False,
 ) -> Callable[[F], F]:
     """Decorate a sync or async mutating function with zero-YAML rollback tracking."""
     if not callable(revert):
@@ -419,6 +503,7 @@ def undoable(
             "on_leftover": on_leftover,
             "name": step_label,
             "sig": fn_sig,
+            "revert_on_uncertain": revert_on_uncertain,
         }
 
         if asyncio.iscoroutinefunction(fn):
@@ -437,22 +522,32 @@ def undoable(
                     p_args, p_kwargs = _prepare_callback_call(probe, fn_sig, args, fwd_kwargs, include_result=False)
                     pre_state = await _maybe_await(probe(*p_args, **p_kwargs))
 
-                res = await fn(*args, **fwd_kwargs)
+                step: _RecordedStep | None = None
                 if stack is not None:
-                    stack.record(
-                        _RecordedStep(
-                            step_name=step_label,
-                            fn_sig=fn_sig,
-                            args=args,
-                            kwargs=fwd_kwargs,
-                            result=res,
-                            pre_state=pre_state,
-                            revert_fn=revert,
-                            probe_fn=probe,
-                            on_leftover=on_leftover,
-                        ),
+                    step = _RecordedStep(
+                        step_name=step_label,
+                        fn_sig=fn_sig,
+                        args=args,
+                        kwargs=fwd_kwargs,
+                        result=None,
+                        pre_state=pre_state,
+                        revert_fn=revert,
+                        probe_fn=probe,
+                        on_leftover=on_leftover,
+                        status="IN_FLIGHT",
                         call_key=call_key,
+                        revert_on_uncertain=revert_on_uncertain,
                     )
+                    stack.append_step(step)
+
+                try:
+                    res = await fn(*args, **fwd_kwargs)
+                except BaseException as exc:
+                    if stack is not None and step is not None:
+                        stack.mark_uncertain_error(step, exc)
+                    raise
+                if stack is not None and step is not None:
+                    stack.mark_committed(step, res)
                 return res
 
             async_wrapper._sagad_undoable = spec  # type: ignore[attr-defined]
@@ -472,22 +567,32 @@ def undoable(
                 p_args, p_kwargs = _prepare_callback_call(probe, fn_sig, args, fwd_kwargs, include_result=False)
                 pre_state = probe(*p_args, **p_kwargs)
 
-            res = fn(*args, **fwd_kwargs)
+            step: _RecordedStep | None = None
             if stack is not None:
-                stack.record(
-                    _RecordedStep(
-                        step_name=step_label,
-                        fn_sig=fn_sig,
-                        args=args,
-                        kwargs=fwd_kwargs,
-                        result=res,
-                        pre_state=pre_state,
-                        revert_fn=revert,
-                        probe_fn=probe,
-                        on_leftover=on_leftover,
-                    ),
+                step = _RecordedStep(
+                    step_name=step_label,
+                    fn_sig=fn_sig,
+                    args=args,
+                    kwargs=fwd_kwargs,
+                    result=None,
+                    pre_state=pre_state,
+                    revert_fn=revert,
+                    probe_fn=probe,
+                    on_leftover=on_leftover,
+                    status="IN_FLIGHT",
                     call_key=call_key,
+                    revert_on_uncertain=revert_on_uncertain,
                 )
+                stack.append_step(step)
+
+            try:
+                res = fn(*args, **fwd_kwargs)
+            except BaseException as exc:
+                if stack is not None and step is not None:
+                    stack.mark_uncertain_error(step, exc)
+                raise
+            if stack is not None and step is not None:
+                stack.mark_committed(step, res)
             return res
 
         sync_wrapper._sagad_undoable = spec  # type: ignore[attr-defined]
