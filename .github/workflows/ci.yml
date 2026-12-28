@@ -230,3 +230,24 @@ jobs:
 
           python tests/integration/test_official_mcp_sdk.py
           SAGACTL_BIN=/tmp/sagactl SAGAD_BIN=/tmp/sagad python tests/integration/test_mcp_streamable_e2e.py
+
+  test-mcp-official-sdk:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install official Python MCP SDK
+        run: python -m pip install --upgrade pip "mcp>=1.25,<3" httpx uvicorn
+      - name: Build sagactl and sagad
+        run: |
+          go build -o /tmp/sagactl ./cmd/sagactl
+          go build -o /tmp/sagad ./cmd/sagad
+      - name: Verify real official Python MCP SDK (JSON & SSE Streamable HTTP + sagad driver:mcp)
+        run: python tests/mcp_sdk_compat/run_ci_verify.py

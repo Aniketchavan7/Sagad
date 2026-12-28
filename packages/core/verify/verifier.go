@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -36,6 +35,7 @@ type Options struct {
 	PostgresDSN      string
 	StripeTestKeyEnv string
 	DriftHook        string
+	GuardSetupHook   string
 	// Standalone MCP tool-pair mode fields.
 	MCPURL     string
 	ActionTool string
@@ -131,6 +131,9 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 	}
 	r := runner.NewRunner(fallbackSecretProvider{overrides: secretMap})
 	r.RegisterDriver(ocs.DriverHTTP, runner.NewHTTPDriver(runner.HTTPDriverConfig{AllowPrivateNetwork: true}))
+	mcpDriver := runner.NewMCPDriver(runner.HTTPDriverConfig{AllowPrivateNetwork: true})
+	defer func() { _ = mcpDriver.Close() }()
+	r.RegisterDriver(ocs.DriverMCP, mcpDriver)
 
 	var pgPool *pgxpool.Pool
 	if testManifest.Spec.Driver == ocs.DriverPostgres {
@@ -548,6 +551,14 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 		switch {
 		case testManifest.Spec.Reversibility == ocs.ReversibilityIrreversible:
 			runID := fmt.Sprintf("verify_gate_%d", time.Now().UnixNano())
+			var s0 string
+			if testManifest.Spec.Preflight != nil {
+				var pErr error
+				s0, pErr = probeState(runID, 0, nil, true)
+				if pErr != nil {
+					return StatusFail, fmt.Sprintf("baseline probe S0 before gate failed: %v", pErr), "", ""
+				}
+			}
 			_, err := exec.ExecuteToolCall(ctx, gateway.CallRequest{
 				RunID:    runID,
 				AgentID:  "verifier",
@@ -556,18 +567,69 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 			})
 			var ge *gateway.GateError
 			if !errors.As(err, &ge) {
-				return StatusFail, fmt.Sprintf("expected AWAITING_GATE, got %v", err), "", ""
+				return StatusFail, fmt.Sprintf("expected AWAITING_GATE, got %v", err), s0, ""
+			}
+			var sAfter string
+			if testManifest.Spec.Preflight != nil && !createResource {
+				var aErr error
+				sAfter, aErr = probeState(runID, 1, nil, true)
+				if aErr != nil {
+					return StatusFail, fmt.Sprintf("post-gate probe failed: %v", aErr), s0, ""
+				}
+				if sAfter != s0 {
+					return StatusFail, fmt.Sprintf("gated call mutated target state while AWAITING_GATE: S0=%s S_after=%s", s0, sAfter), s0, sAfter
+				}
 			}
 			rb, rbErr := exec.RollbackRun(ctx, runID, "verifier", "gate boundary")
 			if rbErr != nil {
-				return StatusFail, fmt.Sprintf("rollback failed: %v", rbErr), "", ""
+				return StatusFail, fmt.Sprintf("rollback failed: %v", rbErr), s0, sAfter
 			}
-			return StatusPass, fmt.Sprintf("irreversible tool paused at AWAITING_GATE (rollback=%s)", rb.Status), "", ""
+			return StatusPass, fmt.Sprintf("irreversible tool paused at AWAITING_GATE with zero target mutation (rollback=%s)", rb.Status), s0, sAfter
 
 		case testManifest.Spec.ReversibilityGuard != nil:
-			// Never evaluate reversibilityGuard against a hardcoded synthetic map;
-			// live violation testing requires a real guard-triggering target state.
-			return StatusSkip, "cannot inject live guard-triggering target state without setup hook", "", ""
+			if strings.TrimSpace(opts.GuardSetupHook) == "" {
+				return StatusSkip, "no --guard-setup-hook configured to place live target into guard-blocking state", "", ""
+			}
+			if testManifest.Spec.Preflight == nil {
+				return StatusUnverified, "no preflight state probe configured; cannot verify live guard boundary", "", ""
+			}
+			runID := fmt.Sprintf("verify_guard_%d", time.Now().UnixNano())
+			s0, err := probeState(runID, 0, nil, true)
+			if err != nil {
+				return StatusFail, fmt.Sprintf("baseline probe S0 failed: %v", err), "", ""
+			}
+			res, err := exec.ExecuteToolCall(ctx, gateway.CallRequest{
+				RunID:    runID,
+				AgentID:  "verifier",
+				ToolName: testManifest.Metadata.Name,
+				Input:    opts.Input,
+			})
+			if err != nil {
+				return StatusFail, fmt.Sprintf("forward before guard hook failed: %v", err), s0, ""
+			}
+			fwdOut := res.Extracted
+			if hErr := runDriftHook(ctx, opts.GuardSetupHook); hErr != nil {
+				return StatusFail, fmt.Sprintf("guard setup hook failed: %v", hErr), s0, ""
+			}
+			sGuard, err := probeState(runID, 1, fwdOut, false)
+			if err != nil {
+				return StatusFail, fmt.Sprintf("guard-state probe failed: %v", err), s0, ""
+			}
+			rb, rbErr := exec.RollbackRun(ctx, runID, "verifier", "live guard boundary")
+			if rbErr != nil {
+				return StatusFail, fmt.Sprintf("rollback failed during guard check: %v", rbErr), sGuard, ""
+			}
+			sAfter, err := probeState(runID, 2, fwdOut, false)
+			if err != nil {
+				return StatusFail, fmt.Sprintf("post-guard probe failed: %v", err), sGuard, ""
+			}
+			if rb.Status != string(saga.RunPartiallyCompensated) || rb.DlqCount < 1 {
+				return StatusFail, fmt.Sprintf("reversibilityGuard did not block rollback (got status=%s, dlq=%d, S_after=%s)", rb.Status, rb.DlqCount, sAfter), sGuard, sAfter
+			}
+			if sAfter != sGuard {
+				return StatusFail, fmt.Sprintf("target state changed despite reversibilityGuard violation: S_guard=%s S_after=%s", sGuard, sAfter), sGuard, sAfter
+			}
+			return StatusPass, fmt.Sprintf("live reversibilityGuard blocked unsafe undo (status=%s, dlq=%d, unchanged=%s)", rb.Status, rb.DlqCount, sAfter), sGuard, sAfter
 
 		default:
 			return StatusSkip, "no guard or gate configured on manifest", "", ""
@@ -612,7 +674,23 @@ func runMCPMode(ctx context.Context, opts Options) (*Report, error) {
 	}
 	report := &Report{ToolName: opts.ActionTool, Mode: ModeMCP}
 	client := &http.Client{Timeout: 10 * time.Second}
-	sessionID, _ := runner.DoMCPStreamableHandshake(ctx, client, opts.MCPURL, nil, "sagactl-verify")
+	sessionID, protocolVer, _ := runner.DoMCPStreamableHandshake(ctx, client, opts.MCPURL, nil, "sagactl-verify")
+	if sessionID != "" {
+		defer func() {
+			dCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if dReq, dErr := http.NewRequestWithContext(dCtx, http.MethodDelete, opts.MCPURL, nil); dErr == nil {
+				dReq.Header.Set("Mcp-Session-Id", sessionID)
+				if protocolVer != "" {
+					dReq.Header.Set("MCP-Protocol-Version", protocolVer)
+				}
+				if dResp, doErr := client.Do(dReq); doErr == nil {
+					_, _ = io.Copy(io.Discard, io.LimitReader(dResp.Body, 4*1024))
+					_ = dResp.Body.Close()
+				}
+			}
+		}()
+	}
 	var nextID int64
 
 	callTool := func(name string, args map[string]any) (map[string]any, error) {
@@ -632,6 +710,9 @@ func runMCPMode(ctx context.Context, opts Options) (*Report, error) {
 		req.Header.Set("Accept", "application/json, text/event-stream")
 		if sessionID != "" {
 			req.Header.Set("Mcp-Session-Id", sessionID)
+			if protocolVer != "" {
+				req.Header.Set("MCP-Protocol-Version", protocolVer)
+			}
 		}
 		resp, err := client.Do(req)
 		if err != nil {
@@ -735,16 +816,11 @@ func runTimedPhase(name PhaseName, fn func() (PhaseStatus, string, string, strin
 }
 
 func runDriftHook(ctx context.Context, rawCmd string) error {
-	parts := strings.Fields(rawCmd)
-	if len(parts) == 0 {
+	if strings.TrimSpace(rawCmd) == "" {
 		return nil
 	}
-	cmd := exec.CommandContext(ctx, parts[0], parts[1:]...)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
-	}
-	return nil
+	_, _, err := runSubprocess(ctx, 15*time.Second, rawCmd, os.Environ())
+	return err
 }
 
 func cloneManifestWithTarget(m *ocs.Manifest, targetURL string) *ocs.Manifest {

@@ -390,7 +390,7 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 			}
 		}
 		if len(distinctS1) <= 1 && !sawPayloadAck {
-			return StatusUnverified, "target script did not demonstrate sensitivity to SAGAD_INPUT_PAYLOAD (identical S1 across distinct payloads)", firstS1, lastS1
+			return StatusUnverified, "target script did not demonstrate sensitivity to SAGAD_INPUT_PAYLOAD; odd inputs were not exercised", firstS1, lastS1
 		}
 
 		// Seeded 3-step forward chain rolled back in strict LIFO order.

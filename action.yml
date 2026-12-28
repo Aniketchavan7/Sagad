@@ -77,6 +77,10 @@ inputs:
     description: "Optional concurrent Agent B mutation command for CONCURRENT_AGENT_SURVIVAL (script mode)"
     required: false
     default: ""
+  guard-setup-hook:
+    description: "Optional command to place live target into reversibilityGuard-blocking state during GUARD_OR_GATE_BOUNDARY"
+    required: false
+    default: ""
   torture:
     description: "Enable nastier torture phases (LATE_UNDO_REPLAY, ODD_INPUTS_AND_CHAINS, MIDFLIGHT_PERMISSION_REVOKE)"
     required: false
@@ -193,6 +197,7 @@ runs:
         INPUT_SETTLE_MS: ${{ inputs.settle-ms }}
         INPUT_TIMEOUT: ${{ inputs.timeout }}
         INPUT_CONCURRENT_ACT_CMD: ${{ inputs.concurrent-act-cmd }}
+        INPUT_GUARD_SETUP_HOOK: ${{ inputs.guard-setup-hook }}
         INPUT_TORTURE: ${{ inputs.torture }}
         INPUT_LEFTOVERS_OUT: ${{ inputs.leftovers-out }}
         INPUT_JUNIT_OUT: ${{ inputs.junit-out }}
@@ -248,6 +253,9 @@ runs:
         fi
         if [ -n "$INPUT_CONCURRENT_ACT_CMD" ]; then
           ARGS+=(--concurrent-act "$INPUT_CONCURRENT_ACT_CMD")
+        fi
+        if [ -n "$INPUT_GUARD_SETUP_HOOK" ]; then
+          ARGS+=(--guard-setup-hook "$INPUT_GUARD_SETUP_HOOK")
         fi
         if [ "$INPUT_TORTURE" = "true" ]; then
           ARGS+=(--torture)

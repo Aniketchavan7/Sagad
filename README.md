@@ -8,7 +8,7 @@
 [![PyPI](https://img.shields.io/pypi/v/sagad)](https://pypi.org/project/sagad/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-`sagactl verify` runs deterministic fault-injection checks against any undo implementation—no-op 200 OKs, partial restores, duplicate retries, mid-flight timeouts, concurrent mutations, and revoked auth—proving whether target state actually returns to baseline `S0`. When you also need runtime enforcement, the `sagad` MCP gateway records writes in a durable SQLite/Postgres saga ledger and orchestrates LIFO rollbacks with DLQ and leftovers reporting.
+`sagactl verify` runs deterministic fault-injection checks against any undo implementation—no-op 200 OKs, partial restores, duplicate retries, mid-flight timeouts, concurrent mutations, and revoked auth—proving whether target state actually returns to baseline `S0`. When you also want optional pre-1.0 runtime gating and LIFO rollback orchestration, `sagad` records writes in a SQLite/Postgres ledger with DLQ and leftovers reporting.
 
 ---
 
