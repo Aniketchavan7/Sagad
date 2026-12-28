@@ -48,14 +48,25 @@ const (
 	StatusUnverified PhaseStatus = "UNVERIFIED"
 )
 
+// EffectClass classifies the post-undo accounting outcome for a phase or effect.
+type EffectClass string
+
+const (
+	EffectRestored     EffectClass = "RESTORED"
+	EffectCompensated  EffectClass = "COMPENSATED"
+	EffectLeftOver     EffectClass = "LEFT_OVER"
+	EffectIrreversible EffectClass = "IRREVERSIBLE"
+)
+
 // PhaseResult captures timing, status, and diagnostic evidence for one phase.
 type PhaseResult struct {
-	Phase      PhaseName   `json:"phase"`
-	Status     PhaseStatus `json:"status"`
-	DurationMs int64       `json:"duration_ms"`
-	Detail     string      `json:"detail,omitempty"`
-	Before     string      `json:"before,omitempty"`
-	After      string      `json:"after,omitempty"`
+	Phase       PhaseName   `json:"phase"`
+	Status      PhaseStatus `json:"status"`
+	EffectClass EffectClass `json:"effect_class,omitempty"`
+	DurationMs  int64       `json:"duration_ms"`
+	Detail      string      `json:"detail,omitempty"`
+	Before      string      `json:"before,omitempty"`
+	After       string      `json:"after,omitempty"`
 }
 
 // Report is the complete output emitted by sagactl verify.
@@ -134,7 +145,11 @@ func (r *Report) FormatTable() string {
 	fmt.Fprintf(&b, "Sagad Fault Verification Report: %s (mode=%s)\n", redact.Scrub(r.ToolName), r.Mode)
 	fmt.Fprintf(&b, "%-32s %-6s %8s  %s\n", "PHASE", "STATUS", "TIME", "DETAIL")
 	for _, p := range r.Phases {
-		fmt.Fprintf(&b, "%-32s %-6s %6dms  %s\n", p.Phase, p.Status, p.DurationMs, redact.Scrub(p.Detail))
+		status := string(p.Status)
+		if p.EffectClass != "" {
+			status = fmt.Sprintf("%s[%s]", p.Status, p.EffectClass)
+		}
+		fmt.Fprintf(&b, "%-32s %-18s %6dms  %s\n", p.Phase, status, p.DurationMs, redact.Scrub(p.Detail))
 	}
 	fmt.Fprintf(&b, "Summary: %d passed, %d failed, %d unverified, %d skipped (%dms)\n", r.Passed, r.Failed, r.Unverified, r.Skipped, r.DurationMs)
 	if r.Leftovers != nil && !r.Leftovers.IsEmpty() {

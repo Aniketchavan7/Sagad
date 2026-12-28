@@ -25,6 +25,7 @@ func newVerifyCmd() *cobra.Command {
 		stripeTestKeyEnv string
 		driftHook        string
 		guardSetupHook   string
+		compensationRule string
 		mcpURL           string
 		actionTool       string
 		undoTool         string
@@ -131,6 +132,7 @@ func newVerifyCmd() *cobra.Command {
 				StripeTestKeyEnv: stripeTestKeyEnv,
 				DriftHook:        driftHook,
 				GuardSetupHook:   guardSetupHook,
+				CompensationRule: compensationRule,
 				MCPURL:           mcpURL,
 				ActionTool:       actionTool,
 				UndoTool:         undoTool,
@@ -237,6 +239,7 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().StringVar(&stripeTestKeyEnv, "stripe-test-key-env", "STRIPE_TEST_KEY", "Env var containing Stripe test-mode API key")
 	cmd.Flags().StringVar(&driftHook, "drift-hook", "", "Optional command run out-of-band to simulate drift during CONCURRENT_DRIFT_CAS")
 	cmd.Flags().StringVar(&guardSetupHook, "guard-setup-hook", "", "Optional command run to place live target into a reversibilityGuard-blocking state during GUARD_OR_GATE_BOUNDARY")
+	cmd.Flags().StringVar(&compensationRule, "compensation-rule", "", "Optional net-zero / compensating-entry predicate (e.g. '$.net_balance == 0 && $.has_reversal == true') accepted as COMPENSATED when S2 != S0")
 	cmd.Flags().StringVar(&mcpURL, "mcp-url", "", "Standalone upstream MCP endpoint URL (mcp mode)")
 	cmd.Flags().StringVar(&actionTool, "action-tool", "", "Action tool name (mcp mode)")
 	cmd.Flags().StringVar(&undoTool, "undo-tool", "", "Undo tool name (mcp mode)")

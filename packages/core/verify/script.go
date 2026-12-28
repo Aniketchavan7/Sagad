@@ -119,8 +119,10 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 	}
 
 	var lastKey, lastActStdout, lastS0 string
+	compRule := strings.TrimSpace(opts.CompensationRule)
+	var lastS2Class EffectClass
 
-	// Phase 1: HAPPY_PATH_ROUNDTRIP (S0 -> act -> S1 != S0 -> undo -> S2 == S0)
+	// Phase 1: HAPPY_PATH_ROUNDTRIP (S0 -> act -> S1 != S0 -> undo -> S2 == S0 or compensated)
 	report.Phases = append(report.Phases, runTimedPhase(PhaseHappyPathRoundtrip, func() (PhaseStatus, string, string, string) {
 		key := newCallKey()
 		lastKey = key
@@ -172,6 +174,22 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 			return StatusFail, fmt.Sprintf("post-undo probe S2 failed: %v", err), s0, ""
 		}
 		if s2 != s0 {
+			if compRule != "" {
+				ok, compMsg, cErr := evalCompensationRule(compRule, s0Val, s2Val)
+				if cErr != nil {
+					lastS2Class = EffectLeftOver
+					return StatusFail, fmt.Sprintf("invalid compensation rule: %v", cErr), s0, s2
+				}
+				if ok {
+					lastS2Class = EffectCompensated
+					return StatusPass, fmt.Sprintf("verified COMPENSATED (%s): S0=%s -> S1=%s -> S2=%s", compMsg, s0, s1, s2), s0, s2
+				}
+				lastS2Class = EffectLeftOver
+				diffs, diffStr := ComputeStateDiffs(s0Val, s2Val, s0, s2)
+				ensureLeftovers("RESIDUAL_STATE_AFTER_UNDO", diffs, nil, fmt.Sprintf("Compensation rule failed (%s); fix undo reversal entry.", compMsg))
+				return StatusFail, fmt.Sprintf("compensation rule failed (%s): diff=%s", compMsg, diffStr), s0, s2
+			}
+			lastS2Class = EffectLeftOver
 			diffs, diffStr := ComputeStateDiffs(s0Val, s2Val, s0, s2)
 			ensureLeftovers("RESIDUAL_STATE_AFTER_UNDO", diffs, nil, "Fix undo implementation so every mutated field returns to baseline S0.")
 			return StatusFail, fmt.Sprintf("state not restored after undo: diff=%s", diffStr), s0, s2
@@ -183,13 +201,18 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 			}
 			sCtrl, ctrlVal := ParseNormalizedState(ctrlRaw, opts.IgnoreFields)
 			if s2 != sCtrl {
+				lastS2Class = EffectLeftOver
 				diffs, diffStr := ComputeStateDiffs(ctrlVal, s2Val, sCtrl, s2)
 				ensureLeftovers("CONTROL_DRIFT", diffs, nil, "Compare target against untouched control to eliminate hidden side-effects.")
 				return StatusFail, fmt.Sprintf("post-undo state drifted from untouched control: diff=%s", diffStr), sCtrl, s2
 			}
 		}
+		lastS2Class = EffectRestored
 		return StatusPass, fmt.Sprintf("verified S0=%s -> S1=%s -> S2=%s", s0, s1, s2), s0, s2
 	}))
+	if n := len(report.Phases); n > 0 && lastS2Class != "" {
+		report.Phases[n-1].EffectClass = lastS2Class
+	}
 
 	// Phase 2: IDEMPOTENT_UNDO_REPEAT (run undo a second time on already-restored state)
 	report.Phases = append(report.Phases, runTimedPhase(PhaseIdempotentUndoRepeat, func() (PhaseStatus, string, string, string) {
@@ -206,12 +229,27 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 			return StatusFail, fmt.Sprintf("post-repeat-undo probe S3 failed: %v", err), lastS0, ""
 		}
 		if s3 != lastS0 {
+			if compRule != "" {
+				if ok, compMsg, cErr := evalCompensationRule(compRule, s0Val, s3Val); cErr == nil && ok {
+					return StatusPass, fmt.Sprintf("repeated undo remained COMPENSATED (%s, S3=%s)", compMsg, s3), lastS0, s3
+				}
+			}
 			diffs, diffStr := ComputeStateDiffs(s0Val, s3Val, lastS0, s3)
 			ensureLeftovers("NON_IDEMPOTENT_UNDO", diffs, []string{"undo_1"}, "Guard undo with an idempotency token so repeated runs are no-ops.")
 			return StatusFail, fmt.Sprintf("non-idempotent undo corrupted state: diff=%s", diffStr), lastS0, s3
 		}
 		return StatusPass, fmt.Sprintf("repeated undo remained idempotent (S3=%s)", s3), lastS0, s3
 	}))
+	if n := len(report.Phases); n > 0 && report.Phases[n-1].Phase == PhaseIdempotentUndoRepeat {
+		switch {
+		case report.Phases[n-1].Status == StatusPass && strings.Contains(report.Phases[n-1].Detail, "COMPENSATED"):
+			report.Phases[n-1].EffectClass = EffectCompensated
+		case report.Phases[n-1].Status == StatusPass:
+			report.Phases[n-1].EffectClass = EffectRestored
+		case report.Phases[n-1].Status == StatusFail:
+			report.Phases[n-1].EffectClass = EffectLeftOver
+		}
+	}
 
 	// Phase 3: CLIENT_RETRY_DEDUP (run act twice with identical SAGAD_CALL_KEY)
 	report.Phases = append(report.Phases, runTimedPhase(PhaseClientRetryDedup, func() (PhaseStatus, string, string, string) {
@@ -251,12 +289,27 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 			return StatusFail, fmt.Sprintf("dedup post-undo probe S2 failed: %v", err), s0, ""
 		}
 		if s2 != s0 {
+			if compRule != "" {
+				if ok, compMsg, cErr := evalCompensationRule(compRule, s0Val, s2Val); cErr == nil && ok {
+					return StatusPass, fmt.Sprintf("retry deduped and COMPENSATED (%s, S1a==S1b=%s, S2=%s)", compMsg, s1a, s2), s0, s2
+				}
+			}
 			diffs, diffStr := ComputeStateDiffs(s0Val, s2Val, s0, s2)
 			ensureLeftovers("DEDUP_ROLLBACK_LEAK", diffs, nil, "Ensure undo cleanly reverts deduplicated calls.")
 			return StatusFail, fmt.Sprintf("dedup rollback leaked state: diff=%s", diffStr), s0, s2
 		}
 		return StatusPass, fmt.Sprintf("retry deduped (S1a==S1b=%s, restored S2=%s)", s1a, s2), s0, s2
 	}))
+	if n := len(report.Phases); n > 0 && report.Phases[n-1].Phase == PhaseClientRetryDedup {
+		switch {
+		case report.Phases[n-1].Status == StatusPass && strings.Contains(report.Phases[n-1].Detail, "COMPENSATED"):
+			report.Phases[n-1].EffectClass = EffectCompensated
+		case report.Phases[n-1].Status == StatusPass:
+			report.Phases[n-1].EffectClass = EffectRestored
+		case report.Phases[n-1].Status == StatusFail:
+			report.Phases[n-1].EffectClass = EffectLeftOver
+		}
+	}
 
 	// Phase 4: LATE_UNDO_REPLAY (replay undo after key expiration with fresh call key)
 	report.Phases = append(report.Phases, runTimedPhase(PhaseLateUndoReplay, func() (PhaseStatus, string, string, string) {

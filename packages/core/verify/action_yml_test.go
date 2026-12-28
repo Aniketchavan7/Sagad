@@ -1,7 +1,9 @@
 package verify
 
 import (
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -43,5 +45,31 @@ func TestActionYMLSecurityAndSingleRun(t *testing.T) {
 	}
 	if verifyInvocations != 1 {
 		t.Fatalf("expected exactly 1 sagactl verify invocation across action.yml steps, found %d", verifyInvocations)
+	}
+}
+
+func TestActionYMLEnvExpansionPreservesNestedDoubleQuotes(t *testing.T) {
+	bashPath, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not available")
+	}
+	if strings.Contains(strings.ToLower(bashPath), `\system32\bash.exe`) {
+		t.Skip("skipping Windows WSL bash.exe shim; runs natively on Linux CI")
+	}
+	script := `ARGS=(verify --markdown)
+if [ -n "$INPUT_PROBE_CMD" ]; then
+  ARGS+=(--probe "$INPUT_PROBE_CMD")
+fi
+printf '%s' "${ARGS[3]}"`
+	want := `psql -c "SELECT \"ok\" FROM items WHERE id = 'abc'"`
+	//nolint:gosec // test executes constant bash snippet to verify env var quoting
+	cmd := exec.CommandContext(context.Background(), bashPath, "-c", script)
+	cmd.Env = append(os.Environ(), "INPUT_PROBE_CMD="+want)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("bash failed: %v\n%s", err, string(out))
+	}
+	if string(out) != want {
+		t.Fatalf("nested double quotes mangled:\ngot:  %q\nwant: %q", string(out), want)
 	}
 }

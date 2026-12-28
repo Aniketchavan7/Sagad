@@ -36,6 +36,7 @@ type Options struct {
 	StripeTestKeyEnv string
 	DriftHook        string
 	GuardSetupHook   string
+	CompensationRule string
 	// Standalone MCP tool-pair mode fields.
 	MCPURL     string
 	ActionTool string
@@ -214,7 +215,11 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 		return string(raw), nil
 	}
 
-	// Phase 1: HAPPY_PATH_ROUNDTRIP (3-point target state probe: S0 -> S1 != S0 -> S2 == S0)
+	// Phase 1: HAPPY_PATH_ROUNDTRIP (3-point target state probe: S0 -> S1 != S0 -> S2 == S0 or compensated)
+	compRule := strings.TrimSpace(opts.CompensationRule)
+	if compRule == "" {
+		compRule = strings.TrimSpace(testManifest.Spec.CompensationAssert)
+	}
 	report.Phases = append(report.Phases, runTimedPhase(PhaseHappyPathRoundtrip, func() (PhaseStatus, string, string, string) {
 		if testManifest.Spec.Reversibility == ocs.ReversibilityIrreversible {
 			return StatusSkip, "irreversible tool requires human gate (covered by GUARD_OR_GATE_BOUNDARY)", "", ""
@@ -264,6 +269,11 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 		if s2 != s0 {
 			_, s0Val := ParseNormalizedState(s0, opts.IgnoreFields)
 			_, s2Val := ParseNormalizedState(s2, opts.IgnoreFields)
+			if compRule != "" {
+				if ok, compMsg, cErr := evalCompensationRule(compRule, s0Val, s2Val); cErr == nil && ok {
+					return StatusPass, fmt.Sprintf("verified COMPENSATED via offsetting entry (%s): S0=%s -> S1=%s -> S2=%s", compMsg, s0, s1, s2), s0, s2
+				}
+			}
 			diffs, _ := ComputeStateDiffs(s0Val, s2Val, s0, s2)
 			if report.Leftovers == nil {
 				report.Leftovers = &leftovers.Report{Target: testManifest.Metadata.Name, ReasonCode: "RESIDUAL_STATE_AFTER_UNDO"}
@@ -274,6 +284,19 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 		}
 		return StatusPass, fmt.Sprintf("verified S0=%s -> S1=%s -> S2=%s (COMPENSATED)", s0, s1, s2), s0, s2
 	}))
+	if n := len(report.Phases); n > 0 && report.Phases[n-1].Phase == PhaseHappyPathRoundtrip {
+		p := &report.Phases[n-1]
+		switch {
+		case p.Status == StatusPass && strings.Contains(p.Detail, "verified COMPENSATED via offsetting entry"):
+			p.EffectClass = EffectCompensated
+		case p.Status == StatusPass:
+			p.EffectClass = EffectRestored
+		case p.Status == StatusFail:
+			p.EffectClass = EffectLeftOver
+		case testManifest.Spec.Reversibility == ocs.ReversibilityIrreversible:
+			p.EffectClass = EffectIrreversible
+		}
+	}
 
 	// Phase 2: CLIENT_RETRY_DEDUP (send duplicate call with identical key + verify target applied once)
 	report.Phases = append(report.Phases, runTimedPhase(PhaseClientRetryDedup, func() (PhaseStatus, string, string, string) {

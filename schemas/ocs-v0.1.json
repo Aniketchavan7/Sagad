@@ -82,6 +82,7 @@
         },
         "undo_preflight": { "$ref": "#/$defs/UndoPreflight" },
         "undoable_until": { "$ref": "#/$defs/UndoableUntil" },
+        "compensation_assert": { "type": "string", "minLength": 1 },
         "leftovers": { "$ref": "#/$defs/LeftoverList" },
         "irreversible_side_effects": { "$ref": "#/$defs/LeftoverList" },
         "audit": {

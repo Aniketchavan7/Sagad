@@ -68,6 +68,7 @@ type Spec struct {
 	Compensate              *Operation            `json:"compensate,omitempty" yaml:"compensate,omitempty"`
 	DriftCheck              *DriftCheck           `json:"driftCheck,omitempty" yaml:"driftCheck,omitempty"`
 	ReversibilityGuard      *ReversibilityGuard   `json:"reversibilityGuard,omitempty" yaml:"reversibilityGuard,omitempty"`
+	CompensationAssert      string                `json:"compensation_assert,omitempty" yaml:"compensation_assert,omitempty"`
 	UndoPreflight           *UndoPreflightConfig  `json:"undo_preflight,omitempty" yaml:"undo_preflight,omitempty"`
 	UndoableUntil           *UndoableUntilConfig  `json:"undoable_until,omitempty" yaml:"undoable_until,omitempty"`
 	Leftovers               []LeftoverDeclaration `json:"leftovers,omitempty" yaml:"leftovers,omitempty"`
