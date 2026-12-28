@@ -114,7 +114,7 @@ func ListUpstreamTools(ctx context.Context, mcpURL string, allowPrivate bool, cu
 
 	// Best-effort handshake: try Streamable HTTP initialize + notifications/initialized,
 	// falling back to 2026-07-28 server/discover.
-	if sid, ok := runner.DoMCPStreamableHandshake(ctx, client, mcpURL, nil, "sagactl-draft"); ok {
+	if sid, _, ok := runner.DoMCPStreamableHandshake(ctx, client, mcpURL, nil, "sagactl-draft"); ok {
 		sessionID = sid
 	} else if _, err := callRPC("server/discover", nil); err != nil {
 		return nil, fmt.Errorf("draft: upstream handshake failed (%v)", err)

@@ -356,3 +356,127 @@ func TestBlocker1_MCPSSEStreamableResponseCommitsAndRollbacks(t *testing.T) {
 		t.Fatalf("expected SSE rollback to restore balance=0, got %d", balance)
 	}
 }
+
+func TestBlocker1_PreWireErrorsMarkFailedAndCorrupt200MarksUnknown(t *testing.T) {
+	t.Run("pre_wire_template_error_marks_failed_non_dispatched", func(t *testing.T) {
+		var wireHits int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			wireHits++
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		manifest := &ocs.Manifest{
+			APIVersion: ocs.APIVersion,
+			Kind:       ocs.Kind,
+			Metadata:   ocs.Metadata{Name: "prewire.bad_tmpl", Version: "0.1.0"},
+			Spec: ocs.Spec{
+				Reversibility: ocs.ReversibilityReversible,
+				Driver:        ocs.DriverHTTP,
+				InputSchema:   map[string]any{"type": "object"},
+				Forward: &ocs.Operation{
+					TimeoutMs: 1000,
+					Method:    http.MethodPost,
+					URL:       srv.URL + "/items/{{ .input.missing_required_field }}",
+				},
+			},
+		}
+		manifests := map[string]*ocs.Manifest{manifest.Metadata.Name: manifest}
+		polCfg := &policy.Config{
+			APIVersion:    "policy.sagad.io/v1alpha1",
+			Version:       "1",
+			DefaultAction: "deny",
+			Rules:         []policy.Rule{{ID: "allow-pre", Tool: manifest.Metadata.Name, Action: policy.ActionAllow}},
+		}
+		exec, _, _, store := newTestSQLiteGateway(t, manifests, polCfg, gateway.AuthConfig{})
+		_, callErr := exec.ExecuteToolCall(context.Background(), gateway.CallRequest{
+			RunID:    "run_prewire",
+			AgentID:  "agent-p",
+			ToolName: manifest.Metadata.Name,
+			Input:    map[string]any{},
+		})
+		if callErr == nil || !runner.IsProvenNonDispatchedError(callErr) {
+			t.Fatalf("expected proven non-dispatched error, got %v", callErr)
+		}
+		if wireHits != 0 {
+			t.Fatalf("expected 0 wire hits on pre-wire template error, got %d", wireHits)
+		}
+		var step *ledger.Step
+		if err := store.WithTx(context.Background(), func(tx ledger.Tx) error {
+			var err error
+			step, err = tx.GetStep(context.Background(), "run_prewire", 1)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if saga.StepState(step.State) != saga.StateFailed || !saga.IsProvenNonDispatched(step.OutputJSON) {
+			t.Fatalf("expected FAILED (proven_non_dispatched), got state=%s output=%s", step.State, string(step.OutputJSON))
+		}
+		rb, err := exec.RollbackRun(context.Background(), "run_prewire", "ops-pre", "rollback prewire")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rb.Status != string(saga.RunCompensated) || rb.DlqCount != 0 {
+			t.Fatalf("expected COMPENSATED dlq=0 for proven non-dispatched failure, got status=%s dlq=%d", rb.Status, rb.DlqCount)
+		}
+	})
+
+	t.Run("http_200_corrupt_json_after_write_marks_unknown", func(t *testing.T) {
+		var balance int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			balance -= 100
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":"cbtxn_trunc"`))
+		}))
+		defer srv.Close()
+
+		manifest := &ocs.Manifest{
+			APIVersion: ocs.APIVersion,
+			Kind:       ocs.Kind,
+			Metadata:   ocs.Metadata{Name: "http.corrupt200", Version: "0.1.0"},
+			Spec: ocs.Spec{
+				Reversibility: ocs.ReversibilityReversible,
+				Driver:        ocs.DriverHTTP,
+				InputSchema:   map[string]any{"type": "object"},
+				Forward: &ocs.Operation{
+					TimeoutMs: 1000,
+					Method:    http.MethodPost,
+					URL:       srv.URL + "/apply",
+					Extract:   map[string]string{"txn_id": "$.id"},
+				},
+			},
+		}
+		manifests := map[string]*ocs.Manifest{manifest.Metadata.Name: manifest}
+		polCfg := &policy.Config{
+			APIVersion:    "policy.sagad.io/v1alpha1",
+			Version:       "1",
+			DefaultAction: "deny",
+			Rules:         []policy.Rule{{ID: "allow-c", Tool: manifest.Metadata.Name, Action: policy.ActionAllow}},
+		}
+		exec, _, _, store := newTestSQLiteGateway(t, manifests, polCfg, gateway.AuthConfig{})
+		_, callErr := exec.ExecuteToolCall(context.Background(), gateway.CallRequest{
+			RunID:    "run_corrupt",
+			AgentID:  "agent-c",
+			ToolName: manifest.Metadata.Name,
+			Input:    map[string]any{},
+		})
+		if callErr == nil || runner.IsProvenNonDispatchedError(callErr) {
+			t.Fatalf("expected indeterminate error for corrupt 200 JSON, got %v", callErr)
+		}
+		var step *ledger.Step
+		if err := store.WithTx(context.Background(), func(tx ledger.Tx) error {
+			var err error
+			step, err = tx.GetStep(context.Background(), "run_corrupt", 1)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if saga.StepState(step.State) != saga.StateUnknown {
+			t.Fatalf("expected UNKNOWN state on corrupt 200 JSON, got %s", step.State)
+		}
+		if balance != -100 {
+			t.Fatalf("expected balance -100, got %d", balance)
+		}
+	})
+}

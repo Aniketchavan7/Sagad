@@ -128,8 +128,8 @@ func rpcIDsEqual(a, b any) bool {
 
 // DoMCPStreamableHandshake performs the MCP Streamable HTTP initialize +
 // notifications/initialized handshake, sending Accept: application/json, text/event-stream
-// and returning any server-issued Mcp-Session-Id.
-func DoMCPStreamableHandshake(ctx context.Context, client *http.Client, serverURL string, extraHeaders map[string]string, clientName string) (sessionID string, initOK bool) {
+// and returning any server-issued Mcp-Session-Id and negotiated protocolVersion.
+func DoMCPStreamableHandshake(ctx context.Context, client *http.Client, serverURL string, extraHeaders map[string]string, clientName string) (sessionID, protocolVersion string, initOK bool) {
 	if client == nil {
 		client = http.DefaultClient
 	}
@@ -148,7 +148,7 @@ func DoMCPStreamableHandshake(ctx context.Context, client *http.Client, serverUR
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, serverURL, bytes.NewReader(initBody))
 	if err != nil {
-		return "", false
+		return "", "", false
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
@@ -157,15 +157,21 @@ func DoMCPStreamableHandshake(ctx context.Context, client *http.Client, serverUR
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", false
+		return "", "", false
 	}
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 	_ = resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", false
+		return "", "", false
 	}
-	if env, pErr := ParseMCPHTTPResponse(resp.Header.Get("Content-Type"), respBody, 0); pErr == nil && env != nil && env.Error != nil {
-		return "", false
+	negotiatedProto := "2025-11-25"
+	if env, pErr := ParseMCPHTTPResponse(resp.Header.Get("Content-Type"), respBody, 0); pErr == nil && env != nil {
+		if env.Error != nil {
+			return "", "", false
+		}
+		if pv, ok := env.Result["protocolVersion"].(string); ok && strings.TrimSpace(pv) != "" {
+			negotiatedProto = strings.TrimSpace(pv)
+		}
 	}
 
 	sid := strings.TrimSpace(resp.Header.Get("Mcp-Session-Id"))
@@ -182,6 +188,9 @@ func DoMCPStreamableHandshake(ctx context.Context, client *http.Client, serverUR
 		if sid != "" {
 			nReq.Header.Set("Mcp-Session-Id", sid)
 		}
+		if negotiatedProto != "" {
+			nReq.Header.Set("MCP-Protocol-Version", negotiatedProto)
+		}
 		for k, v := range extraHeaders {
 			nReq.Header.Set(k, v)
 		}
@@ -190,5 +199,5 @@ func DoMCPStreamableHandshake(ctx context.Context, client *http.Client, serverUR
 			_ = nResp.Body.Close()
 		}
 	}
-	return sid, true
+	return sid, negotiatedProto, true
 }

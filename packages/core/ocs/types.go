@@ -157,11 +157,11 @@ type Operation struct {
 	BodyTemplate string            `json:"bodyTemplate,omitempty" yaml:"bodyTemplate,omitempty"`
 	SQL               string            `json:"sql,omitempty" yaml:"sql,omitempty"`
 	Params            []string          `json:"params,omitempty" yaml:"params,omitempty"`
-	ServerURL                  string            `json:"serverUrl,omitempty" yaml:"serverUrl,omitempty"`
-	ToolName                   string            `json:"toolName,omitempty" yaml:"toolName,omitempty"`
-	ArgumentsTemplate          string            `json:"argumentsTemplate,omitempty" yaml:"argumentsTemplate,omitempty"`
-	DefiniteRejectionStatusCodes []int           `json:"definiteRejectionStatusCodes,omitempty" yaml:"definiteRejectionStatusCodes,omitempty"`
-	Extract                    map[string]string `json:"extract,omitempty" yaml:"extract,omitempty"`
+	ServerURL                 string            `json:"serverUrl,omitempty" yaml:"serverUrl,omitempty"`
+	ToolName                  string            `json:"toolName,omitempty" yaml:"toolName,omitempty"`
+	ArgumentsTemplate         string            `json:"argumentsTemplate,omitempty" yaml:"argumentsTemplate,omitempty"`
+	DefiniteRejectionStatuses []int             `json:"definiteRejectionStatuses,omitempty" yaml:"definiteRejectionStatuses,omitempty"`
+	Extract                   map[string]string `json:"extract,omitempty" yaml:"extract,omitempty"`
 }
 
 // DriftCheck configures post-forward drift detection during rollback.

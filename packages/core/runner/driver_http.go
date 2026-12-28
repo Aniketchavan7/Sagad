@@ -288,15 +288,24 @@ func (d *HTTPDriver) listStripeBalanceTxns(ctx context.Context, baseURL string, 
 }
 
 func isExplicitDefiniteRejection(op *ocs.Operation, code int) bool {
-	if op == nil || code < 400 || code >= 500 || code == 524 {
+	if code < 400 || code >= 500 || code == http.StatusRequestTimeout || code == http.StatusTooManyRequests || code == 524 {
 		return false
 	}
-	for _, allowed := range op.DefiniteRejectionStatusCodes {
-		if allowed == code {
-			return true
+	if op != nil && len(op.DefiniteRejectionStatuses) > 0 {
+		for _, allowed := range op.DefiniteRejectionStatuses {
+			if allowed == code {
+				return true
+			}
 		}
+		return false
 	}
-	return false
+	// Safe pre-commit client rejections with readable body.
+	switch code {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusUnprocessableEntity:
+		return true
+	default:
+		return false
+	}
 }
 
 func (d *HTTPDriver) do(ctx context.Context, m *ocs.Manifest, op *ocs.Operation, tc TemplateContext) (*ExecResult, error) {
@@ -362,7 +371,7 @@ func (d *HTTPDriver) do(ctx context.Context, m *ocs.Manifest, op *ocs.Operation,
 		return nil, fmt.Errorf("%w: read response: %w", ErrIndeterminateOutcome, err)
 	}
 	if len(respBody) > maxHTTPResponseBytes {
-		return nil, fmt.Errorf("%w: %w: response exceeded %d byte limit", ErrIndeterminateOutcome, ErrNonRetryable, maxHTTPResponseBytes)
+		return nil, fmt.Errorf("%w: %w: %w (%d byte limit)", ErrBodyTooLarge, ErrIndeterminateOutcome, ErrNonRetryable, maxHTTPResponseBytes)
 	}
 
 	if resp.StatusCode == http.StatusPreconditionFailed {
@@ -392,7 +401,13 @@ func (d *HTTPDriver) do(ctx context.Context, m *ocs.Manifest, op *ocs.Operation,
 		var parsed map[string]any
 		dec := json.NewDecoder(bytes.NewReader(respBody))
 		dec.UseNumber()
-		if err := dec.Decode(&parsed); err == nil && parsed != nil {
+		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		isJSONResp := strings.Contains(ct, "application/json")
+		if err := dec.Decode(&parsed); err != nil {
+			if len(op.Extract) > 0 || isJSONResp {
+				return nil, fmt.Errorf("%w: %w: invalid json response on http %d: %v", ErrIndeterminateOutcome, ErrNonRetryable, resp.StatusCode, err)
+			}
+		} else if parsed != nil {
 			if len(op.Extract) > 0 {
 				for outKey, jsonPath := range op.Extract {
 					if val, extractErr := ExtractDotPath(parsed, jsonPath); extractErr == nil {

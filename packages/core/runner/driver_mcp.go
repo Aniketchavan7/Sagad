@@ -16,14 +16,19 @@ import (
 	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
 )
 
-// MCPDriver invokes upstream MCP servers (both 2026-07-28 and legacy 2025-11-25)
+type mcpSessionState struct {
+	id    string
+	proto string
+}
+
+// MCPDriver invokes upstream MCP servers (both 2026-07-28 and Streamable HTTP 2025-11-25)
 // with the same SSRF dialer guard, secret scrubbing, drift checks, and indeterminate
 // error semantics as HTTPDriver.
 type MCPDriver struct {
 	cfg      HTTPDriverConfig
 	client   *http.Client
 	mu       sync.Mutex
-	sessions map[string]string // serverURL -> Mcp-Session-Id
+	sessions map[string]mcpSessionState // serverURL -> session
 }
 
 // NewMCPDriver constructs an SSRF-hardened upstream MCP Driver.
@@ -41,8 +46,39 @@ func NewMCPDriver(cfg HTTPDriverConfig) *MCPDriver {
 	return &MCPDriver{
 		cfg:      cfg,
 		client:   &http.Client{Transport: transport},
-		sessions: make(map[string]string),
+		sessions: make(map[string]mcpSessionState),
 	}
+}
+
+// Close sends best-effort DELETE session termination requests for cached MCP sessions.
+func (d *MCPDriver) Close() error {
+	d.mu.Lock()
+	snapshot := make(map[string]mcpSessionState, len(d.sessions))
+	for k, v := range d.sessions {
+		snapshot[k] = v
+		delete(d.sessions, k)
+	}
+	d.mu.Unlock()
+
+	for serverURL, st := range snapshot {
+		if st.id == "" {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		req, err := http.NewRequestWithContext(ctx, http.MethodDelete, serverURL, nil)
+		if err == nil {
+			req.Header.Set("Mcp-Session-Id", st.id)
+			if st.proto != "" {
+				req.Header.Set("MCP-Protocol-Version", st.proto)
+			}
+			if resp, doErr := d.client.Do(req); doErr == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4*1024))
+				_ = resp.Body.Close()
+			}
+		}
+		cancel()
+	}
+	return nil
 }
 
 // ExecutePreflight calls the manifest's read-only upstream MCP preflight tool.
@@ -144,7 +180,7 @@ func (d *MCPDriver) call(ctx context.Context, m *ocs.Manifest, op *ocs.Operation
 	defer cancel()
 
 	// Ensure Streamable HTTP / legacy session exists (or accept stateless 2026-07-28 servers).
-	sessionID := d.ensureSession(callCtx, renderedURL, headers)
+	sess := d.ensureSession(callCtx, renderedURL, headers)
 
 	bodyBytes, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
@@ -165,8 +201,11 @@ func (d *MCPDriver) call(ctx context.Context, m *ocs.Manifest, op *ocs.Operation
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json, text/event-stream")
-	if sessionID != "" {
-		httpReq.Header.Set("Mcp-Session-Id", sessionID)
+	if sess.id != "" {
+		httpReq.Header.Set("Mcp-Session-Id", sess.id)
+		if sess.proto != "" {
+			httpReq.Header.Set("MCP-Protocol-Version", sess.proto)
+		}
 	} else {
 		httpReq.Header.Set("MCP-Protocol-Version", "2026-07-28")
 		httpReq.Header.Set("Mcp-Method", "tools/call")
@@ -194,7 +233,7 @@ func (d *MCPDriver) call(ctx context.Context, m *ocs.Manifest, op *ocs.Operation
 		return nil, fmt.Errorf("%w: read mcp response: %w", ErrIndeterminateOutcome, err)
 	}
 	if len(respBody) > maxHTTPResponseBytes {
-		return nil, fmt.Errorf("%w: %w: mcp response exceeded %d byte limit", ErrIndeterminateOutcome, ErrNonRetryable, maxHTTPResponseBytes)
+		return nil, fmt.Errorf("%w: %w: %w (%d byte limit)", ErrBodyTooLarge, ErrIndeterminateOutcome, ErrNonRetryable, maxHTTPResponseBytes)
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		if isExplicitDefiniteRejection(op, resp.StatusCode) {
@@ -243,21 +282,22 @@ func (d *MCPDriver) call(ctx context.Context, m *ocs.Manifest, op *ocs.Operation
 	}, nil
 }
 
-func (d *MCPDriver) ensureSession(ctx context.Context, serverURL string, headers map[string]string) string {
+func (d *MCPDriver) ensureSession(ctx context.Context, serverURL string, headers map[string]string) mcpSessionState {
 	d.mu.Lock()
-	if sid, ok := d.sessions[serverURL]; ok {
+	if st, ok := d.sessions[serverURL]; ok {
 		d.mu.Unlock()
-		return sid
+		return st
 	}
 	d.mu.Unlock()
 
-	sid, _ := DoMCPStreamableHandshake(ctx, d.client, serverURL, headers, "sagad-mcp-driver")
+	sid, proto, _ := DoMCPStreamableHandshake(ctx, d.client, serverURL, headers, "sagad-mcp-driver")
+	st := mcpSessionState{id: sid, proto: proto}
 	if sid != "" {
 		d.mu.Lock()
-		d.sessions[serverURL] = sid
+		d.sessions[serverURL] = st
 		d.mu.Unlock()
 	}
-	return sid
+	return st
 }
 
 func extractMCPResultMap(result map[string]any) map[string]any {

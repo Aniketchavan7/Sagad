@@ -24,8 +24,10 @@ var (
 	// ErrPreDispatch wraps errors proven to occur strictly before the request hits the network
 	// (template render, invalid URL/JSON marshal, SQL safety/param resolution, pre-connect DNS).
 	ErrPreDispatch = errors.New("runner: pre-dispatch error")
-	// ErrDefiniteRejection wraps explicit client-configured 4xx non-committed rejections.
+	// ErrDefiniteRejection wraps explicit client-configured or safe pre-commit 4xx non-committed rejections.
 	ErrDefiniteRejection = errors.New("runner: definite non-committed rejection")
+	// ErrBodyTooLarge signals a response exceeding the bounded read cap (post-dispatch, outcome unknown).
+	ErrBodyTooLarge = errors.New("runner: response body exceeded limit")
 	// ErrNonRetryable wraps terminal driver errors (stops retry backoff loop).
 	ErrNonRetryable = errors.New("runner: non-retryable error")
 	// ErrIndeterminateOutcome signals a post-dispatch error (timeout, EOF, 5xx/524, oversized body)
@@ -38,16 +40,38 @@ var (
 	ErrPermissionDenied = errors.New("runner: permission denied")
 )
 
+// NonDispatchedError marks an error proven to occur strictly before any bytes
+// were written to the remote target.
+type NonDispatchedError struct {
+	Err error
+}
+
+func (e *NonDispatchedError) Error() string {
+	if e == nil || e.Err == nil {
+		return ErrPreDispatch.Error()
+	}
+	return e.Err.Error()
+}
+
+func (e *NonDispatchedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
 // IsProvenNonDispatchedError reports whether err proves a mutation was never
-// sent on the wire to the target (or matched an explicitly declared pre-commit rejection).
+// sent on the wire to the target (or matched a definite pre-commit rejection).
 func IsProvenNonDispatchedError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, ErrIndeterminateOutcome) {
+	if errors.Is(err, ErrIndeterminateOutcome) || errors.Is(err, ErrBodyTooLarge) {
 		return false
 	}
-	return errors.Is(err, ErrPreDispatch) ||
+	var nd *NonDispatchedError
+	return errors.As(err, &nd) ||
+		errors.Is(err, ErrPreDispatch) ||
 		errors.Is(err, ErrDefiniteRejection) ||
 		errors.Is(err, ErrSSRFBlocked) ||
 		errors.Is(err, ErrSecretNotFound) ||
@@ -220,15 +244,23 @@ func scrubErr(err error, secretVal string) error {
 		}
 	}
 	msg = string(audit.ScrubSecrets([]byte(msg)))
-	// Preserve all matching sentinel errors for errors.Is checks while guaranteeing scrubbed text.
+	// Preserve all matching sentinel errors for errors.Is/errors.As checks while guaranteeing scrubbed text.
 	var matched []error
-	for _, s := range []error{ErrPermissionDenied, ErrDriftDetected, ErrGuardViolation, ErrSSRFBlocked, ErrSecretNotFound, ErrUnsupportedDriver, ErrNonRetryable, ErrIndeterminateOutcome} {
+	for _, s := range []error{ErrPreDispatch, ErrDefiniteRejection, ErrBodyTooLarge, ErrPermissionDenied, ErrDriftDetected, ErrGuardViolation, ErrSSRFBlocked, ErrSecretNotFound, ErrUnsupportedDriver, ErrNonRetryable, ErrIndeterminateOutcome} {
 		if errors.Is(err, s) {
 			matched = append(matched, s)
 		}
 	}
+	var nd *NonDispatchedError
+	hasND := errors.As(err, &nd)
+	var outErr error
 	if len(matched) > 0 {
-		return fmt.Errorf("%w: %s", errors.Join(matched...), msg)
+		outErr = fmt.Errorf("%w: %s", errors.Join(matched...), msg)
+	} else {
+		outErr = errors.New(msg)
 	}
-	return errors.New(msg)
+	if hasND {
+		return &NonDispatchedError{Err: outErr}
+	}
+	return outErr
 }
