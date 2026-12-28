@@ -327,6 +327,10 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 			{label: "unicode_emoji_rtl_cyrillic", amount: "10", note: "refund 🔥🚀💳 — тест — مرحبا", requireUTF8: true},
 		}
 
+		distinctS1 := make(map[string]struct{}, len(cases))
+		sawPayloadAck := false
+		var firstS1, lastS1 string
+
 		for _, tc := range cases {
 			k := newCallKey()
 			payloadBytes, _ := json.Marshal(map[string]any{
@@ -335,6 +339,7 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 				"label":  tc.label,
 			})
 			oddEnv := []string{
+				"SAGAD_INPUT_PAYLOAD=" + string(payloadBytes),
 				"SAGAD_TEST_INPUT_JSON=" + string(payloadBytes),
 				"SAGAD_TEST_INT=" + tc.amount,
 				"SAGAD_TEST_NOTE=" + tc.note,
@@ -352,6 +357,15 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 			s1, s1Val, err := probe("odd_probe_s1_"+tc.label, k)
 			if err != nil {
 				return StatusFail, fmt.Sprintf("odd case %s S1 probe failed: %v", tc.label, err), s0, ""
+			}
+			if firstS1 == "" {
+				firstS1 = s1
+			}
+			lastS1 = s1
+			distinctS1[s1] = struct{}{}
+			if strings.Contains(actOut, "9007199254740993") || strings.Contains(s1, "9007199254740993") ||
+				(tc.note != "" && strings.TrimSpace(tc.note) != "" && (strings.Contains(s1, tc.note) || strings.Contains(actOut, tc.note))) {
+				sawPayloadAck = true
 			}
 			if tc.expectExactInt != "" && jsonHasNumberPrecisionLoss(s1Val, tc.expectExactInt) {
 				ensureLeftovers("NUMERIC_PRECISION_LOSS", []leftovers.ResidualItem{{Path: "$.balance_or_amount", Want: tc.expectExactInt, Got: s1}}, nil, "Decode JSON numbers with json.Number / int64 instead of float64.")
@@ -374,6 +388,9 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 				ensureLeftovers("ODD_INPUT_RESIDUAL", diffs, nil, fmt.Sprintf("Fix act/undo handling for edge input %q.", tc.label))
 				return StatusFail, fmt.Sprintf("odd case %s leaked state after undo: %s", tc.label, diffStr), s0, s2
 			}
+		}
+		if len(distinctS1) <= 1 && !sawPayloadAck {
+			return StatusUnverified, "target script did not demonstrate sensitivity to SAGAD_INPUT_PAYLOAD (identical S1 across distinct payloads)", firstS1, lastS1
 		}
 
 		// Seeded 3-step forward chain rolled back in strict LIFO order.
@@ -402,6 +419,7 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 				"note":   fmt.Sprintf("chain_step_%d_seed_%d", stepIdx, seed),
 			})
 			env := []string{
+				"SAGAD_INPUT_PAYLOAD=" + string(payloadBytes),
 				"SAGAD_TEST_INPUT_JSON=" + string(payloadBytes),
 				"SAGAD_TEST_INT=" + amtStr,
 				"SAGAD_SEED=" + strconv.FormatInt(seed, 10),

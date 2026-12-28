@@ -465,24 +465,82 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 		if proxy == nil || testManifest.Spec.Reversibility == ocs.ReversibilityIrreversible {
 			return StatusSkip, "requires HTTP target URL fault proxy and reversible tool", "", ""
 		}
+		if testManifest.Spec.Preflight == nil {
+			return StatusUnverified, "no preflight state probe configured; cannot verify compensation crash recovery", "", ""
+		}
 		runID := fmt.Sprintf("verify_comp_crash_%d", time.Now().UnixNano())
-		if _, err := exec.ExecuteToolCall(ctx, gateway.CallRequest{
+		s0, err := probeState(runID, 0, nil, true)
+		if err != nil {
+			return StatusFail, fmt.Sprintf("baseline probe S0 failed: %v", err), "", ""
+		}
+		res, err := exec.ExecuteToolCall(ctx, gateway.CallRequest{
 			RunID:    runID,
 			AgentID:  "verifier",
 			ToolName: testManifest.Metadata.Name,
 			Input:    opts.Input,
-		}); err != nil {
-			return StatusFail, fmt.Sprintf("forward failed: %v", err), "", ""
-		}
-		proxy.dropNextComp.Store(true)
-		rb, err := exec.RollbackRun(ctx, runID, "verifier", "simulate comp crash")
+		})
 		if err != nil {
-			return StatusFail, fmt.Sprintf("rollback failed: %v", err), "", ""
+			return StatusFail, fmt.Sprintf("forward failed: %v", err), s0, ""
 		}
-		if rb.Status != string(saga.RunCompensated) && rb.Status != string(saga.RunPartiallyCompensated) {
-			return StatusFail, fmt.Sprintf("unexpected rollback status %s", rb.Status), "", ""
+		fwdOut := res.Extracted
+		s1, err := probeState(runID, 1, fwdOut, false)
+		if err != nil {
+			return StatusFail, fmt.Sprintf("post-forward probe S1 failed: %v", err), s0, ""
 		}
-		return StatusPass, fmt.Sprintf("compensation crash handled safely (status=%s, dlq=%d)", rb.Status, rb.DlqCount), "", ""
+		if s1 == s0 {
+			return StatusFail, fmt.Sprintf("forward did not mutate target state: S0=%s S1=%s", s0, s1), s0, s1
+		}
+
+		// Simulate a mid-compensation daemon crash: acquire a short lease, enter
+		// COMPENSATING, let the lease expire, arm dropNextComp, then run reaper recovery.
+		var fwdStep *ledger.Step
+		_ = store.WithTx(ctx, func(tx ledger.Tx) error {
+			fwdStep, _ = tx.GetStep(ctx, runID, res.StepSeq)
+			return nil
+		})
+		if fwdStep == nil {
+			return StatusFail, "missing step row before crash simulation", s0, s1
+		}
+		if err := coord.AcquireLease(ctx, runID, res.StepSeq, "crashed-worker", 1*time.Millisecond); err != nil {
+			return StatusFail, fmt.Sprintf("acquire crash lease failed: %v", err), s0, s1
+		}
+		if err := coord.TransitionStep(ctx, runID, res.StepSeq, saga.StateCompensating, fwdStep.OutputJSON); err != nil {
+			return StatusFail, fmt.Sprintf("transition to COMPENSATING failed: %v", err), s0, s1
+		}
+		time.Sleep(40 * time.Millisecond)
+
+		proxy.dropNextComp.Store(true)
+		if err := exec.ReapExpiredLeases(ctx); err != nil {
+			proxy.dropNextComp.Store(false)
+			return StatusFail, fmt.Sprintf("lease reap crash recovery failed: %v", err), s0, s1
+		}
+		proxy.dropNextComp.Store(false)
+
+		rb, err := exec.RollbackRun(ctx, runID, "verifier", "finalize comp crash recovery")
+		if err != nil {
+			return StatusFail, fmt.Sprintf("post-recovery rollback failed: %v", err), s0, s1
+		}
+		s2, err := probeState(runID, 2, fwdOut, false)
+		if err != nil {
+			return StatusFail, fmt.Sprintf("post-recovery probe S2 failed: %v", err), s0, s1
+		}
+		if rb.Status != string(saga.RunCompensated) || rb.DlqCount > 0 {
+			if rb.Leftovers != nil && !rb.Leftovers.IsEmpty() {
+				report.Leftovers = rb.Leftovers
+			}
+			return StatusFail, fmt.Sprintf("compensation crash recovery did not complete cleanly (status=%s, dlq=%d, S0=%s, S2=%s)", rb.Status, rb.DlqCount, s0, s2), s0, s2
+		}
+		if s2 != s0 {
+			_, s0Val := ParseNormalizedState(s0, opts.IgnoreFields)
+			_, s2Val := ParseNormalizedState(s2, opts.IgnoreFields)
+			diffs, _ := ComputeStateDiffs(s0Val, s2Val, s0, s2)
+			if report.Leftovers == nil {
+				report.Leftovers = &leftovers.Report{Target: testManifest.Metadata.Name, ReasonCode: "RESIDUAL_STATE_AFTER_UNDO"}
+			}
+			report.Leftovers.ResidualDiffs = append(report.Leftovers.ResidualDiffs, diffs...)
+			return StatusFail, fmt.Sprintf("target state NOT restored after compensation crash recovery: S0=%s S1=%s S2=%s", s0, s1, s2), s0, s2
+		}
+		return StatusPass, fmt.Sprintf("compensation crash recovered safely S0=%s -> S1=%s -> S2=%s (status=%s, dlq=%d)", s0, s1, s2, rb.Status, rb.DlqCount), s0, s2
 	}))
 
 	// Phase 6: GUARD_OR_GATE_BOUNDARY
@@ -507,12 +565,9 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 			return StatusPass, fmt.Sprintf("irreversible tool paused at AWAITING_GATE (rollback=%s)", rb.Status), "", ""
 
 		case testManifest.Spec.ReversibilityGuard != nil:
-			g := testManifest.Spec.ReversibilityGuard
-			ok, gErr := runner.EvalConditionExpression(g.Condition, map[string]any{"invoice_finalized": true}, nil, nil)
-			if gErr == nil && !ok {
-				return StatusPass, fmt.Sprintf("reversibilityGuard triggered on violation (onViolation=%s, condition=%q)", g.OnViolation, g.Condition), "", ""
-			}
-			return StatusSkip, fmt.Sprintf("reversibilityGuard %q could not be synthetically violated (no matching trigger field)", g.Condition), "", ""
+			// Never evaluate reversibilityGuard against a hardcoded synthetic map;
+			// live violation testing requires a real guard-triggering target state.
+			return StatusSkip, "cannot inject live guard-triggering target state without setup hook", "", ""
 
 		default:
 			return StatusSkip, "no guard or gate configured on manifest", "", ""
@@ -557,11 +612,15 @@ func runMCPMode(ctx context.Context, opts Options) (*Report, error) {
 	}
 	report := &Report{ToolName: opts.ActionTool, Mode: ModeMCP}
 	client := &http.Client{Timeout: 10 * time.Second}
+	sessionID, _ := runner.DoMCPStreamableHandshake(ctx, client, opts.MCPURL, nil, "sagactl-verify")
+	var nextID int64
 
 	callTool := func(name string, args map[string]any) (map[string]any, error) {
+		nextID++
+		reqID := nextID
 		body, _ := json.Marshal(map[string]any{
 			"jsonrpc": "2.0",
-			"id":      1,
+			"id":      reqID,
 			"method":  "tools/call",
 			"params":  map[string]any{"name": name, "arguments": args},
 		})
@@ -570,29 +629,40 @@ func runMCPMode(ctx context.Context, opts Options) (*Report, error) {
 			return nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		if sessionID != "" {
+			req.Header.Set("Mcp-Session-Id", sessionID)
+		}
 		resp, err := client.Do(req)
 		if err != nil {
 			return nil, err
 		}
 		defer func() { _ = resp.Body.Close() }()
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		const maxMCPReadBytes = 4 << 20
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxMCPReadBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(raw) > maxMCPReadBytes {
+			return nil, fmt.Errorf("mcp response exceeded %d byte limit", maxMCPReadBytes)
+		}
 		if resp.StatusCode >= 400 {
 			return nil, fmt.Errorf("mcp HTTP %d: %s", resp.StatusCode, string(raw))
 		}
-		var out map[string]any
-		if err := json.Unmarshal(raw, &out); err != nil {
-			return nil, err
+		env, parseErr := runner.ParseMCPHTTPResponse(resp.Header.Get("Content-Type"), raw, reqID)
+		if parseErr != nil {
+			return nil, parseErr
 		}
-		if errObj, ok := out["error"]; ok && errObj != nil {
-			return nil, fmt.Errorf("mcp error: %v", errObj)
+		if env.Error != nil {
+			return nil, fmt.Errorf("mcp error %d: %s", env.Error.Code, env.Error.Message)
 		}
-		if res, ok := out["result"].(map[string]any); ok {
-			if isErr, _ := res["isError"].(bool); isErr {
-				return nil, fmt.Errorf("mcp tool %q returned isError=true: %v", name, res["content"])
+		if env.Result != nil {
+			if isErr, _ := env.Result["isError"].(bool); isErr {
+				return nil, fmt.Errorf("mcp tool %q returned isError=true: %v", name, env.Result["content"])
 			}
-			return res, nil
+			return env.Result, nil
 		}
-		return out, nil
+		return map[string]any{}, nil
 	}
 
 	report.Phases = append(report.Phases, runTimedPhase(PhaseHappyPathRoundtrip, func() (PhaseStatus, string, string, string) {

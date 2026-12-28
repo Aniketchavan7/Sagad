@@ -229,3 +229,4 @@ jobs:
           test "$BAL" = "0"
 
           python tests/integration/test_official_mcp_sdk.py
+          SAGACTL_BIN=/tmp/sagactl SAGAD_BIN=/tmp/sagad python tests/integration/test_mcp_streamable_e2e.py
