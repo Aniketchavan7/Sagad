@@ -56,7 +56,7 @@ func (d *PostgresDriver) resolvePool(ctx context.Context, tc TemplateContext) (*
 	}
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
-		return nil, fmt.Errorf("%w: open postgres pool: %v", ErrNonRetryable, err)
+		return nil, fmt.Errorf("%w: %w: open postgres pool: %v", ErrPreDispatch, ErrNonRetryable, err)
 	}
 	if d.pools == nil {
 		d.pools = make(map[string]*pgxpool.Pool)
@@ -185,7 +185,7 @@ func (d *PostgresDriver) execMutation(ctx context.Context, req ExecRequest, phas
 
 func checkSQLSafety(sqlText string) error {
 	if strings.Contains(sqlText, "{{") || strings.Contains(sqlText, "}}") {
-		return fmt.Errorf("%w: raw template interpolation forbidden in postgres SQL", ErrNonRetryable)
+		return fmt.Errorf("%w: %w: raw template interpolation forbidden in postgres SQL", ErrPreDispatch, ErrNonRetryable)
 	}
 	return nil
 }
@@ -195,7 +195,7 @@ func resolveSQLParams(params []string, tc TemplateContext) ([]any, error) {
 	for _, p := range params {
 		val, err := RenderTemplate(p, tc)
 		if err != nil {
-			return nil, fmt.Errorf("%w: resolve sql param %q: %v", ErrNonRetryable, p, err)
+			return nil, fmt.Errorf("%w: %w: resolve sql param %q: %v", ErrPreDispatch, ErrNonRetryable, p, err)
 		}
 		args = append(args, val)
 	}

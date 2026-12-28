@@ -349,10 +349,10 @@ func newRollbackCmd() *cobra.Command {
 					_, _ = fmt.Fprint(cmd.OutOrStdout(), resp.Leftovers.FormatText())
 				}
 			}
-			if resp.Status == "PARTIALLY_COMPENSATED" {
+			if resp.Status != "COMPENSATED" || resp.DlqCount > 0 {
 				return &exitCodeError{
 					code: 2,
-					err:  fmt.Errorf("run %s partially compensated (dlq_count=%d)", resp.RunID, resp.DlqCount),
+					err:  fmt.Errorf("run %s finished in status %s (dlq_count=%d)", resp.RunID, resp.Status, resp.DlqCount),
 				}
 			}
 			return nil

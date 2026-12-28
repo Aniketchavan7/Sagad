@@ -106,24 +106,24 @@ func (d *MCPDriver) call(ctx context.Context, m *ocs.Manifest, op *ocs.Operation
 	}
 	renderedURL, err := RenderTemplate(serverURL, tc)
 	if err != nil {
-		return nil, fmt.Errorf("%w: render mcp serverUrl: %v", ErrNonRetryable, err)
+		return nil, fmt.Errorf("%w: %w: render mcp serverUrl: %v", ErrPreDispatch, ErrNonRetryable, err)
 	}
 	if !strings.HasPrefix(renderedURL, "https://") && !strings.HasPrefix(renderedURL, "http://") {
 		return nil, fmt.Errorf("%w: unsupported MCP URL scheme in %q", ErrSSRFBlocked, renderedURL)
 	}
 	toolName := strings.TrimSpace(op.ToolName)
 	if toolName == "" {
-		return nil, fmt.Errorf("%w: mcp operation missing toolName", ErrNonRetryable)
+		return nil, fmt.Errorf("%w: %w: mcp operation missing toolName", ErrPreDispatch, ErrNonRetryable)
 	}
 
 	args := map[string]any{}
 	if strings.TrimSpace(op.ArgumentsTemplate) != "" {
 		renderedArgs, err := RenderTemplate(op.ArgumentsTemplate, tc)
 		if err != nil {
-			return nil, fmt.Errorf("%w: render mcp argumentsTemplate: %v", ErrNonRetryable, err)
+			return nil, fmt.Errorf("%w: %w: render mcp argumentsTemplate: %v", ErrPreDispatch, ErrNonRetryable, err)
 		}
 		if err := json.Unmarshal([]byte(renderedArgs), &args); err != nil {
-			return nil, fmt.Errorf("%w: mcp argumentsTemplate must render valid JSON object: %v", ErrNonRetryable, err)
+			return nil, fmt.Errorf("%w: %w: mcp argumentsTemplate must render valid JSON object: %v", ErrPreDispatch, ErrNonRetryable, err)
 		}
 	} else if phase == "compensate" && len(tc.Forward) > 0 {
 		args = tc.Forward
@@ -135,7 +135,7 @@ func (d *MCPDriver) call(ctx context.Context, m *ocs.Manifest, op *ocs.Operation
 	for k, v := range op.Headers {
 		rv, err := RenderTemplate(v, tc)
 		if err != nil {
-			return nil, fmt.Errorf("%w: render mcp header %s: %v", ErrNonRetryable, k, err)
+			return nil, fmt.Errorf("%w: %w: render mcp header %s: %v", ErrPreDispatch, ErrNonRetryable, k, err)
 		}
 		headers[k] = rv
 	}
@@ -143,7 +143,7 @@ func (d *MCPDriver) call(ctx context.Context, m *ocs.Manifest, op *ocs.Operation
 	callCtx, cancel := withOpTimeout(ctx, op.TimeoutMs)
 	defer cancel()
 
-	// Ensure legacy session exists (or accept stateless 2026-07-28 servers).
+	// Ensure Streamable HTTP / legacy session exists (or accept stateless 2026-07-28 servers).
 	sessionID := d.ensureSession(callCtx, renderedURL, headers)
 
 	bodyBytes, err := json.Marshal(map[string]any{
@@ -156,12 +156,12 @@ func (d *MCPDriver) call(ctx context.Context, m *ocs.Manifest, op *ocs.Operation
 		},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("%w: marshal mcp call: %v", ErrNonRetryable, err)
+		return nil, fmt.Errorf("%w: %w: marshal mcp call: %v", ErrPreDispatch, ErrNonRetryable, err)
 	}
 
 	httpReq, err := http.NewRequestWithContext(callCtx, http.MethodPost, renderedURL, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrNonRetryable, err)
+		return nil, fmt.Errorf("%w: %w: %v", ErrPreDispatch, ErrNonRetryable, err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json, text/event-stream")
@@ -179,8 +179,11 @@ func (d *MCPDriver) call(ctx context.Context, m *ocs.Manifest, op *ocs.Operation
 	resp, err := d.client.Do(httpReq)
 	if err != nil {
 		var dnsErr *net.DNSError
-		if errors.Is(err, ErrSSRFBlocked) || errors.As(err, &dnsErr) {
+		if errors.Is(err, ErrSSRFBlocked) {
 			return nil, err
+		}
+		if errors.As(err, &dnsErr) {
+			return nil, fmt.Errorf("%w: %w", ErrPreDispatch, err)
 		}
 		return nil, fmt.Errorf("%w: %w", ErrIndeterminateOutcome, err)
 	}
@@ -190,33 +193,34 @@ func (d *MCPDriver) call(ctx context.Context, m *ocs.Manifest, op *ocs.Operation
 	if err != nil {
 		return nil, fmt.Errorf("%w: read mcp response: %w", ErrIndeterminateOutcome, err)
 	}
+	if len(respBody) > maxHTTPResponseBytes {
+		return nil, fmt.Errorf("%w: %w: mcp response exceeded %d byte limit", ErrIndeterminateOutcome, ErrNonRetryable, maxHTTPResponseBytes)
+	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return nil, fmt.Errorf("%w: %w: mcp http %d from %s", ErrPermissionDenied, ErrNonRetryable, resp.StatusCode, renderedURL)
+		if isExplicitDefiniteRejection(op, resp.StatusCode) {
+			return nil, fmt.Errorf("%w: %w: %w: mcp http %d from %s", ErrPermissionDenied, ErrDefiniteRejection, ErrNonRetryable, resp.StatusCode, renderedURL)
+		}
+		return nil, fmt.Errorf("%w: %w: %w: mcp http %d from %s", ErrPermissionDenied, ErrIndeterminateOutcome, ErrNonRetryable, resp.StatusCode, renderedURL)
 	}
 	if resp.StatusCode >= 400 {
 		if isRetryableHTTPStatus(m, resp.StatusCode) {
 			return nil, &retryableStatusError{code: resp.StatusCode, msg: fmt.Sprintf("mcp http %d from %s", resp.StatusCode, renderedURL)}
 		}
-		return nil, fmt.Errorf("%w: mcp http %d from %s", ErrNonRetryable, resp.StatusCode, renderedURL)
+		if isExplicitDefiniteRejection(op, resp.StatusCode) {
+			return nil, fmt.Errorf("%w: %w: mcp http %d from %s", ErrDefiniteRejection, ErrNonRetryable, resp.StatusCode, renderedURL)
+		}
+		return nil, fmt.Errorf("%w: %w: mcp http %d from %s", ErrIndeterminateOutcome, ErrNonRetryable, resp.StatusCode, renderedURL)
 	}
 
-	var rpcResp struct {
-		Result map[string]any `json:"result"`
-		Error  *struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	dec := json.NewDecoder(bytes.NewReader(respBody))
-	dec.UseNumber()
-	if err := dec.Decode(&rpcResp); err != nil {
-		return nil, fmt.Errorf("%w: invalid mcp json response: %v", ErrNonRetryable, err)
+	rpcResp, parseErr := ParseMCPHTTPResponse(resp.Header.Get("Content-Type"), respBody, 1)
+	if parseErr != nil {
+		return nil, fmt.Errorf("%w: %w: %v", ErrIndeterminateOutcome, ErrNonRetryable, parseErr)
 	}
 	if rpcResp.Error != nil {
-		return nil, fmt.Errorf("%w: mcp error %d: %s", ErrNonRetryable, rpcResp.Error.Code, rpcResp.Error.Message)
+		return nil, fmt.Errorf("%w: %w: mcp error %d: %s", ErrIndeterminateOutcome, ErrNonRetryable, rpcResp.Error.Code, rpcResp.Error.Message)
 	}
 	if isErr, _ := rpcResp.Result["isError"].(bool); isErr {
-		return nil, fmt.Errorf("%w: mcp tool %q returned isError=true", ErrNonRetryable, toolName)
+		return nil, fmt.Errorf("%w: %w: mcp tool %q returned isError=true", ErrIndeterminateOutcome, ErrNonRetryable, toolName)
 	}
 
 	payload := extractMCPResultMap(rpcResp.Result)
@@ -247,39 +251,13 @@ func (d *MCPDriver) ensureSession(ctx context.Context, serverURL string, headers
 	}
 	d.mu.Unlock()
 
-	initBody, _ := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      0,
-		"method":  "initialize",
-		"params": map[string]any{
-			"protocolVersion": "2025-11-25",
-			"capabilities":    map[string]any{},
-			"clientInfo":      map[string]any{"name": "sagad-mcp-driver", "version": "0.1.0"},
-		},
-	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, serverURL, bytes.NewReader(initBody))
-	if err != nil {
-		return ""
+	sid, _ := DoMCPStreamableHandshake(ctx, d.client, serverURL, headers, "sagad-mcp-driver")
+	if sid != "" {
+		d.mu.Lock()
+		d.sessions[serverURL] = sid
+		d.mu.Unlock()
 	}
-	req.Header.Set("Content-Type", "application/json")
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
-	resp, err := d.client.Do(req)
-	if err != nil {
-		return ""
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
-	_ = resp.Body.Close()
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		if sid := strings.TrimSpace(resp.Header.Get("Mcp-Session-Id")); sid != "" {
-			d.mu.Lock()
-			d.sessions[serverURL] = sid
-			d.mu.Unlock()
-			return sid
-		}
-	}
-	return ""
+	return sid
 }
 
 func extractMCPResultMap(result map[string]any) map[string]any {

@@ -340,12 +340,12 @@ func (h *MCPHandler) writeToolError(w http.ResponseWriter, reqID any, err error)
 		writeRPCError(w, http.StatusForbidden, reqID, CodeRunOwnerMismatch, "RUN_OWNER_MISMATCH", err.Error())
 	case errors.Is(err, runner.ErrUnsupportedDriver), errors.Is(err, runner.ErrSecretNotFound):
 		writeRPCError(w, http.StatusInternalServerError, reqID, CodeDriverMisconfig, "DRIVER_MISCONFIGURED", err.Error())
-	case errors.Is(err, runner.ErrDriftDetected), errors.Is(err, runner.ErrNonRetryable), errors.Is(err, runner.ErrSSRFBlocked), errors.Is(err, ErrIdempotencyConflict):
-		writeRPCError(w, http.StatusBadGateway, reqID, CodeExecutionFailed, "EXECUTION_FAILED", err.Error())
 	case errors.As(err, &uoe):
 		writeRPCError(w, http.StatusGatewayTimeout, reqID, CodeOutcomeUnknown, "OUTCOME_UNKNOWN", uoe)
 	case errors.Is(err, runner.ErrIndeterminateOutcome):
 		writeRPCError(w, http.StatusGatewayTimeout, reqID, CodeOutcomeUnknown, "OUTCOME_UNKNOWN", err.Error())
+	case errors.Is(err, runner.ErrDriftDetected), errors.Is(err, runner.ErrNonRetryable), errors.Is(err, runner.ErrSSRFBlocked), errors.Is(err, ErrIdempotencyConflict):
+		writeRPCError(w, http.StatusBadGateway, reqID, CodeExecutionFailed, "EXECUTION_FAILED", err.Error())
 	default:
 		writeRPCError(w, http.StatusServiceUnavailable, reqID, CodeLedgerUnavailable, "LEDGER_UNAVAILABLE", err.Error())
 	}

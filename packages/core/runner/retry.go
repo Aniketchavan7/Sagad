@@ -94,3 +94,7 @@ type retryableStatusError struct {
 func (e *retryableStatusError) Error() string {
 	return e.msg
 }
+
+func (e *retryableStatusError) Unwrap() error {
+	return ErrIndeterminateOutcome
+}

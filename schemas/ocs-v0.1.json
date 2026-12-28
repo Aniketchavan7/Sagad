@@ -136,6 +136,10 @@
         "serverUrl": { "type": "string" },
         "toolName": { "type": "string" },
         "argumentsTemplate": { "type": "string" },
+        "definiteRejectionStatusCodes": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 400, "maximum": 499 }
+        },
         "extract": { "type": "object", "additionalProperties": { "type": "string" } }
       }
     },
