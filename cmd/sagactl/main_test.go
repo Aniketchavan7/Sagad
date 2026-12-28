@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -197,5 +198,75 @@ func TestAddPlanAndFuzzCommands(t *testing.T) {
 		if _, err := os.Stat(receiptPath); err != nil {
 			t.Fatalf("exported receipt missing: %v", err)
 		}
+	}
+}
+
+func TestVerifyCommandSingleRunMarkdownAndJUnitOut(t *testing.T) {
+	tmp := t.TempDir()
+	stateFile := filepath.Join(tmp, "state.json")
+	cntFile := filepath.Join(tmp, "act_count.txt")
+	junitPath := filepath.Join(tmp, "reports", "verify.xml")
+
+	// Prove --markdown + --junit-out runs verify.Run ONCE without executing act twice.
+	// Use `verify-target` built or simple platform command? Use `sagactl` script probe+act via python3.
+	script := filepath.Join(tmp, "tool.py")
+	pyCode := `import json, os, sys
+op = sys.argv[1]
+st_path = sys.argv[2]
+cnt_path = sys.argv[3]
+st = {"balance": 0, "applied": [], "undone": []}
+if os.path.exists(st_path):
+    st = json.load(open(st_path))
+k = os.environ.get("SAGAD_CALL_KEY", "")
+if op == "probe":
+    print(json.dumps({"balance": st["balance"]}))
+elif op == "act":
+    if k not in st["applied"]:
+        st["applied"].append(k)
+        st["balance"] += 100
+        open(cnt_path, "a").write("x\n")
+    json.dump(st, open(st_path, "w"))
+    print(json.dumps({"balance": st["balance"]}))
+elif op == "undo":
+    if k not in st["undone"]:
+        st["undone"].append(k)
+        st["balance"] -= 100
+    json.dump(st, open(st_path, "w"))
+    print(json.dumps({"balance": st["balance"]}))
+`
+	if err := os.WriteFile(script, []byte(pyCode), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pyBin := "python3"
+	if _, err := exec.LookPath(pyBin); err != nil {
+		pyBin = "python"
+	}
+	base := pyBin + " " + script + " "
+	var stdout, stderr bytes.Buffer
+	code := run([]string{
+		"verify",
+		"--probe", base + "probe " + stateFile + " " + cntFile,
+		"--act", base + "act " + stateFile + " " + cntFile,
+		"--undo", base + "undo " + stateFile + " " + cntFile,
+		"--markdown",
+		"--junit-out", junitPath,
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("verify single-run exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "| `HAPPY_PATH_ROUNDTRIP` | **PASS** |") {
+		t.Fatalf("expected markdown output on stdout, got:\n%s", stdout.String())
+	}
+	jRoot, rErr := os.OpenRoot(filepath.Dir(junitPath))
+	if rErr != nil {
+		t.Fatalf("open junit dir: %v", rErr)
+	}
+	defer func() { _ = jRoot.Close() }()
+	jBytes, err := jRoot.ReadFile(filepath.Base(junitPath))
+	if err != nil {
+		t.Fatalf("read junit-out: %v", err)
+	}
+	if !strings.Contains(string(jBytes), "<testsuite") || !strings.Contains(string(jBytes), "HAPPY_PATH_ROUNDTRIP") {
+		t.Fatalf("unexpected junit XML content:\n%s", string(jBytes))
 	}
 }

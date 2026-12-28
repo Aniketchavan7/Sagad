@@ -1,12 +1,12 @@
 ## Summary
-- **Closes Issue:** Fixes # (must be assigned to you before opening a PR)
+- **Closes Issue:** Fixes # (note issue number if applicable)
 - **What changed:** Brief technical summary of files and behavior.
 - **Why this change works:** Explain the root cause, invariant, or design trade-off and why this implementation handles edge cases safely.
 - **Spec / Migration Impact:** None | Updates `schemas/ocs-v0.1.json` | Adds SQL migration.
 
 ## Contribution Rules Check
-- [ ] I was **assigned** to the linked issue before opening this PR.
-- [ ] This is **not** an unsolicited typo, whitespace, or formatting-only PR (those are closed without points).
+- [ ] I aligned on scope via an open issue (or included a clear reproduction) before opening this PR.
+- [ ] This is a substantive fix, test, or documentation update (not a standalone whitespace/style PR).
 - [ ] My PR description explains **why** this change works, not just what files changed.
 - [ ] All 5 CI checks pass (`lint-and-boundary`, `test-unit-race`, `test-python-sdk`, `test-quickstart-e2e`, `test-verify-harness`).
 

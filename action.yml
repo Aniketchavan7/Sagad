@@ -108,9 +108,12 @@ runs:
     - name: Resolve sagactl binary (release archive or action_path build)
       id: install
       shell: bash
+      env:
+        ACTION_REF: ${{ github.action_ref }}
+        SAGAD_TEMP: ${{ runner.temp }}
       run: |
-        REF="${{ github.action_ref }}"
-        OUT="${{ runner.temp }}/sagactl"
+        REF="$ACTION_REF"
+        OUT="${SAGAD_TEMP}/sagactl"
         OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
         ARCH="$(uname -m)"
         case "$ARCH" in
@@ -123,7 +126,7 @@ runs:
           VER="${REF#v}"
           ARCHIVE="sagad_${VER}_${OS}_${ARCH}.tar.gz"
           BASE_URL="https://github.com/ArulSrivastva/Sagad/releases/download/${REF}"
-          DL_DIR="${{ runner.temp }}/sagad-dl"
+          DL_DIR="${SAGAD_TEMP}/sagad-dl"
           mkdir -p "$DL_DIR"
           if curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${DL_DIR}/${ARCHIVE}" && \
              curl -fsSL "${BASE_URL}/checksums.txt" -o "${DL_DIR}/checksums.txt"; then
@@ -145,115 +148,129 @@ runs:
     - name: Build sagactl from action_path
       if: ${{ steps.install.outputs.downloaded != 'true' }}
       shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        SAGAD_TEMP: ${{ runner.temp }}
       run: |
-        cd "${{ github.action_path }}"
-        go build -o "${{ runner.temp }}/sagactl" ./cmd/sagactl
+        cd "$ACTION_PATH"
+        go build -o "${SAGAD_TEMP}/sagactl" ./cmd/sagactl
 
     - name: Run sagactl validate
       if: ${{ inputs.manifests != '' }}
       shell: bash
+      env:
+        SAGAD_TEMP: ${{ runner.temp }}
+        SAGAD_WORKSPACE: ${{ github.workspace }}
+        INPUT_MANIFESTS: ${{ inputs.manifests }}
       run: |
         resolve_path() {
           case "$1" in
-            /*) echo "$1" ;;
-            *) echo "${{ github.workspace }}/$1" ;;
+            /*|[A-Za-z]:*) echo "$1" ;;
+            *) echo "${SAGAD_WORKSPACE}/$1" ;;
           esac
         }
-        "${{ runner.temp }}/sagactl" validate "$(resolve_path "${{ inputs.manifests }}")"
+        "${SAGAD_TEMP}/sagactl" validate "$(resolve_path "$INPUT_MANIFESTS")"
 
     - name: Run sagactl verify
       id: run-verify
       if: ${{ inputs.verify-manifest != '' || inputs.mcp-url != '' || inputs.probe-cmd != '' || inputs.act-cmd != '' || inputs.undo-cmd != '' }}
       shell: bash
+      env:
+        SAGAD_TEMP: ${{ runner.temp }}
+        SAGAD_WORKSPACE: ${{ github.workspace }}
+        INPUT_VERIFY_MANIFEST: ${{ inputs.verify-manifest }}
+        INPUT_INPUT_FILE: ${{ inputs.input-file }}
+        INPUT_TARGET_URL: ${{ inputs.target-url }}
+        INPUT_MCP_URL: ${{ inputs.mcp-url }}
+        INPUT_ACTION_TOOL: ${{ inputs.action-tool }}
+        INPUT_UNDO_TOOL: ${{ inputs.undo-tool }}
+        INPUT_PROBE_TOOL: ${{ inputs.probe-tool }}
+        INPUT_PROBE_CMD: ${{ inputs.probe-cmd }}
+        INPUT_ACT_CMD: ${{ inputs.act-cmd }}
+        INPUT_UNDO_CMD: ${{ inputs.undo-cmd }}
+        INPUT_CONTROL_PROBE_CMD: ${{ inputs.control-probe-cmd }}
+        INPUT_IGNORE_FIELDS: ${{ inputs.ignore-fields }}
+        INPUT_SETTLE_MS: ${{ inputs.settle-ms }}
+        INPUT_TIMEOUT: ${{ inputs.timeout }}
+        INPUT_CONCURRENT_ACT_CMD: ${{ inputs.concurrent-act-cmd }}
+        INPUT_TORTURE: ${{ inputs.torture }}
+        INPUT_LEFTOVERS_OUT: ${{ inputs.leftovers-out }}
+        INPUT_JUNIT_OUT: ${{ inputs.junit-out }}
       run: |
         resolve_path() {
           case "$1" in
-            /*) echo "$1" ;;
-            *) echo "${{ github.workspace }}/$1" ;;
+            /*|[A-Za-z]:*) echo "$1" ;;
+            *) echo "${SAGAD_WORKSPACE}/$1" ;;
           esac
         }
         ARGS=(verify --markdown)
-        BASE_ARGS=(verify)
-        if [ -n "${{ inputs.verify-manifest }}" ]; then
-          MPATH="$(resolve_path "${{ inputs.verify-manifest }}")"
-          ARGS+=(--manifest "$MPATH")
-          BASE_ARGS+=(--manifest "$MPATH")
+        if [ -n "$INPUT_VERIFY_MANIFEST" ]; then
+          ARGS+=(--manifest "$(resolve_path "$INPUT_VERIFY_MANIFEST")")
         fi
-        if [ -n "${{ inputs.input-file }}" ]; then
-          IPATH="$(resolve_path "${{ inputs.input-file }}")"
-          ARGS+=(--input "$IPATH")
-          BASE_ARGS+=(--input "$IPATH")
+        if [ -n "$INPUT_INPUT_FILE" ]; then
+          ARGS+=(--input "$(resolve_path "$INPUT_INPUT_FILE")")
         fi
-        if [ -n "${{ inputs.target-url }}" ]; then
-          ARGS+=(--target-url "${{ inputs.target-url }}")
-          BASE_ARGS+=(--target-url "${{ inputs.target-url }}")
+        if [ -n "$INPUT_TARGET_URL" ]; then
+          ARGS+=(--target-url "$INPUT_TARGET_URL")
         fi
-        if [ -n "${{ inputs.mcp-url }}" ]; then
-          ARGS+=(--mcp-url "${{ inputs.mcp-url }}")
-          BASE_ARGS+=(--mcp-url "${{ inputs.mcp-url }}")
+        if [ -n "$INPUT_MCP_URL" ]; then
+          ARGS+=(--mcp-url "$INPUT_MCP_URL")
         fi
-        if [ -n "${{ inputs.action-tool }}" ]; then
-          ARGS+=(--action-tool "${{ inputs.action-tool }}")
-          BASE_ARGS+=(--action-tool "${{ inputs.action-tool }}")
+        if [ -n "$INPUT_ACTION_TOOL" ]; then
+          ARGS+=(--action-tool "$INPUT_ACTION_TOOL")
         fi
-        if [ -n "${{ inputs.undo-tool }}" ]; then
-          ARGS+=(--undo-tool "${{ inputs.undo-tool }}")
-          BASE_ARGS+=(--undo-tool "${{ inputs.undo-tool }}")
+        if [ -n "$INPUT_UNDO_TOOL" ]; then
+          ARGS+=(--undo-tool "$INPUT_UNDO_TOOL")
         fi
-        if [ -n "${{ inputs.probe-tool }}" ]; then
-          ARGS+=(--probe-tool "${{ inputs.probe-tool }}")
-          BASE_ARGS+=(--probe-tool "${{ inputs.probe-tool }}")
+        if [ -n "$INPUT_PROBE_TOOL" ]; then
+          ARGS+=(--probe-tool "$INPUT_PROBE_TOOL")
         fi
-        if [ -n "${{ inputs.probe-cmd }}" ]; then
-          ARGS+=(--probe "${{ inputs.probe-cmd }}")
-          BASE_ARGS+=(--probe "${{ inputs.probe-cmd }}")
+        if [ -n "$INPUT_PROBE_CMD" ]; then
+          ARGS+=(--probe "$INPUT_PROBE_CMD")
         fi
-        if [ -n "${{ inputs.act-cmd }}" ]; then
-          ARGS+=(--act "${{ inputs.act-cmd }}")
-          BASE_ARGS+=(--act "${{ inputs.act-cmd }}")
+        if [ -n "$INPUT_ACT_CMD" ]; then
+          ARGS+=(--act "$INPUT_ACT_CMD")
         fi
-        if [ -n "${{ inputs.undo-cmd }}" ]; then
-          ARGS+=(--undo "${{ inputs.undo-cmd }}")
-          BASE_ARGS+=(--undo "${{ inputs.undo-cmd }}")
+        if [ -n "$INPUT_UNDO_CMD" ]; then
+          ARGS+=(--undo "$INPUT_UNDO_CMD")
         fi
-        if [ -n "${{ inputs.control-probe-cmd }}" ]; then
-          ARGS+=(--control-probe "${{ inputs.control-probe-cmd }}")
-          BASE_ARGS+=(--control-probe "${{ inputs.control-probe-cmd }}")
+        if [ -n "$INPUT_CONTROL_PROBE_CMD" ]; then
+          ARGS+=(--control-probe "$INPUT_CONTROL_PROBE_CMD")
         fi
-        if [ -n "${{ inputs.ignore-fields }}" ]; then
-          ARGS+=(--ignore-fields "${{ inputs.ignore-fields }}")
-          BASE_ARGS+=(--ignore-fields "${{ inputs.ignore-fields }}")
+        if [ -n "$INPUT_IGNORE_FIELDS" ]; then
+          ARGS+=(--ignore-fields "$INPUT_IGNORE_FIELDS")
         fi
-        if [ -n "${{ inputs.settle-ms }}" ]; then
-          ARGS+=(--settle-ms "${{ inputs.settle-ms }}")
-          BASE_ARGS+=(--settle-ms "${{ inputs.settle-ms }}")
+        if [ -n "$INPUT_SETTLE_MS" ]; then
+          ARGS+=(--settle-ms "$INPUT_SETTLE_MS")
         fi
-        if [ -n "${{ inputs.timeout }}" ]; then
-          ARGS+=(--timeout "${{ inputs.timeout }}")
-          BASE_ARGS+=(--timeout "${{ inputs.timeout }}")
+        if [ -n "$INPUT_TIMEOUT" ]; then
+          ARGS+=(--timeout "$INPUT_TIMEOUT")
         fi
-        if [ -n "${{ inputs.concurrent-act-cmd }}" ]; then
-          ARGS+=(--concurrent-act "${{ inputs.concurrent-act-cmd }}")
-          BASE_ARGS+=(--concurrent-act "${{ inputs.concurrent-act-cmd }}")
+        if [ -n "$INPUT_CONCURRENT_ACT_CMD" ]; then
+          ARGS+=(--concurrent-act "$INPUT_CONCURRENT_ACT_CMD")
         fi
-        if [ "${{ inputs.torture }}" = "true" ]; then
+        if [ "$INPUT_TORTURE" = "true" ]; then
           ARGS+=(--torture)
-          BASE_ARGS+=(--torture)
         fi
         LPATH=""
-        if [ -n "${{ inputs.leftovers-out }}" ]; then
-          LPATH="$(resolve_path "${{ inputs.leftovers-out }}")"
+        if [ -n "$INPUT_LEFTOVERS_OUT" ]; then
+          LPATH="$(resolve_path "$INPUT_LEFTOVERS_OUT")"
           mkdir -p "$(dirname "$LPATH")"
           ARGS+=(--leftovers-out "$LPATH")
-          BASE_ARGS+=(--leftovers-out "$LPATH")
+        fi
+        JPATH=""
+        if [ -n "$INPUT_JUNIT_OUT" ]; then
+          JPATH="$(resolve_path "$INPUT_JUNIT_OUT")"
+          mkdir -p "$(dirname "$JPATH")"
+          ARGS+=(--junit-out "$JPATH")
         fi
 
         set +e
-        REPORT=$("${{ runner.temp }}/sagactl" "${ARGS[@]}")
+        REPORT=$("${SAGAD_TEMP}/sagactl" "${ARGS[@]}")
         VERIFY_EC=$?
         set -e
 
-        REPORT_FILE="${{ runner.temp }}/sagad-verify-report.md"
+        REPORT_FILE="${SAGAD_TEMP}/sagad-verify-report.md"
         printf "%s\n" "$REPORT" > "$REPORT_FILE"
         cat "$REPORT_FILE" >> "$GITHUB_STEP_SUMMARY"
         {
@@ -264,16 +281,11 @@ runs:
           if [ -n "$LPATH" ] && [ -f "$LPATH" ]; then
             echo "leftovers_file=${LPATH}"
           fi
+          if [ -n "$JPATH" ] && [ -f "$JPATH" ]; then
+            echo "junit_path=${JPATH}"
+          fi
         } >> "$GITHUB_OUTPUT"
 
-        if [ -n "${{ inputs.junit-out }}" ]; then
-          JPATH="$(resolve_path "${{ inputs.junit-out }}")"
-          mkdir -p "$(dirname "$JPATH")"
-          set +e
-          "${{ runner.temp }}/sagactl" "${BASE_ARGS[@]}" --junit > "$JPATH"
-          set -e
-          echo "junit_path=${JPATH}" >> "$GITHUB_OUTPUT"
-        fi
         exit "$VERIFY_EC"
 
     - name: Comment on PR (sticky report + unverified write scan)
@@ -281,20 +293,25 @@ runs:
       shell: bash
       env:
         GITHUB_TOKEN: ${{ inputs.github-token }}
+        SAGAD_TEMP: ${{ runner.temp }}
+        PR_NUM: ${{ github.event.pull_request.number }}
+        GH_REPO: ${{ github.repository }}
+        INPUT_SCAN_UNVERIFIED_ACTIONS: ${{ inputs.scan-unverified-actions }}
+        REPORT_FILE: ${{ steps.run-verify.outputs.report_file }}
+        LEFTOVERS_FILE: ${{ steps.run-verify.outputs.leftovers_file }}
       run: |
-        PR_NUM="${{ github.event.pull_request.number }}"
         CHANGED=""
-        if [ "${{ inputs.scan-unverified-actions }}" = "true" ] && command -v gh >/dev/null 2>&1; then
+        if [ "$INPUT_SCAN_UNVERIFIED_ACTIONS" = "true" ] && command -v gh >/dev/null 2>&1; then
           CHANGED="$(gh pr diff "$PR_NUM" --name-only || true)"
         fi
-        CMT_ARGS=(pr-comment --pr "$PR_NUM" --repo "${{ github.repository }}")
-        if [ -f "${{ steps.run-verify.outputs.report_file }}" ]; then
-          CMT_ARGS+=(--report-file "${{ steps.run-verify.outputs.report_file }}")
+        CMT_ARGS=(pr-comment --pr "$PR_NUM" --repo "$GH_REPO")
+        if [ -n "$REPORT_FILE" ] && [ -f "$REPORT_FILE" ]; then
+          CMT_ARGS+=(--report-file "$REPORT_FILE")
         fi
-        if [ -n "${{ steps.run-verify.outputs.leftovers_file }}" ] && [ -f "${{ steps.run-verify.outputs.leftovers_file }}" ]; then
-          CMT_ARGS+=(--leftovers-file "${{ steps.run-verify.outputs.leftovers_file }}")
+        if [ -n "$LEFTOVERS_FILE" ] && [ -f "$LEFTOVERS_FILE" ]; then
+          CMT_ARGS+=(--leftovers-file "$LEFTOVERS_FILE")
         fi
-        if [ "${{ inputs.scan-unverified-actions }}" = "true" ]; then
+        if [ "$INPUT_SCAN_UNVERIFIED_ACTIONS" = "true" ]; then
           CMT_ARGS+=(--scan-unverified --changed-files "$CHANGED")
         fi
-        "${{ runner.temp }}/sagactl" "${CMT_ARGS[@]}"
+        "${SAGAD_TEMP}/sagactl" "${CMT_ARGS[@]}"

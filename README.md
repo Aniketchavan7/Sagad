@@ -1,6 +1,6 @@
 # Sagad
 
-**Crash-test and verify AI agent undo paths in CI, backed by a fail-closed MCP saga proxy.**
+**Test your undo code before you need it — crash-test scripts, MCP tools, and HTTP/SQL mutations in CI.**
 
 [![CI](https://github.com/ArulSrivastva/Sagad/actions/workflows/ci.yml/badge.svg)](https://github.com/ArulSrivastva/Sagad/actions/workflows/ci.yml)
 [![Live Sandbox Verify](https://github.com/ArulSrivastva/Sagad/actions/workflows/sandbox-verify.yml/badge.svg)](https://github.com/ArulSrivastva/Sagad/actions/workflows/sandbox-verify.yml)
@@ -8,9 +8,7 @@
 [![PyPI](https://img.shields.io/pypi/v/sagad)](https://pypi.org/project/sagad/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-AI agents are non-deterministic, yet production stacks wire them directly to mutable databases, billing APIs, and outbound messaging tools. Canceling a rogue agent stops future calls, but every committed row update, credit, and webhook stays behind.
-
-**Sagad** is an Apache-2.0 fault-verification CLI (`sagactl verify`) and fail-closed MCP saga proxy (`sagad`) that tests undo contracts against real crashes, retries, timeouts, and drift before production.
+`sagactl verify` runs deterministic fault-injection checks against any undo implementation—no-op 200 OKs, partial restores, duplicate retries, mid-flight timeouts, concurrent mutations, and revoked auth—proving whether target state actually returns to baseline `S0`. When you also need runtime enforcement, the `sagad` MCP gateway records writes in a durable SQLite/Postgres saga ledger and orchestrates LIFO rollbacks with DLQ and leftovers reporting.
 
 ---
 
@@ -31,30 +29,31 @@ Sagad Zero-Setup Demo (embedded SQLite ledger + strict in-process Stripe simulat
 [1/2] Testing lying no-op undo (target returns 200 OK without restoring balance)...
 Sagad Fault Verification Report: demo.stripe.customer_balance.credit (mode=manifest)
 PHASE                            STATUS     TIME  DETAIL
-HAPPY_PATH_ROUNDTRIP             FAIL       95ms  target state NOT restored after undo (silent leak): S0={"prior_balance":0} S1={"prior_balance":-4500} S2={"prior_balance":-4500}
-CLIENT_RETRY_DEDUP               FAIL       92ms  dedup rollback leaked state: S0={"prior_balance":-4500} S2={"prior_balance":-9000}
-MID_FORWARD_TIMEOUT_UNKNOWN      PASS       68ms  dropped response entered UNKNOWN and failed safe (PARTIALLY_COMPENSATED, dlq=1, S2={"prior_balance":-13500})
+HAPPY_PATH_ROUNDTRIP             FAIL       39ms  target state NOT restored after undo (silent leak): S0={"prior_balance":0} S1={"prior_balance":-4500} S2={"prior_balance":-4500}
+CLIENT_RETRY_DEDUP               FAIL       37ms  dedup rollback leaked state: S0={"prior_balance":-4500} S2={"prior_balance":-9000}
+MID_FORWARD_TIMEOUT_UNKNOWN      PASS       30ms  dropped response entered UNKNOWN and failed safe (PARTIALLY_COMPENSATED, dlq=1, S2={"prior_balance":-13500})
 CONCURRENT_DRIFT_CAS             SKIP        0ms  no --drift-hook supplied for external state mutation
-MID_COMPENSATE_CRASH_RECOVERY    PASS       84ms  compensation crash handled safely (status=COMPENSATED, dlq=0)
-GUARD_OR_GATE_BOUNDARY           PASS        0ms  reversibilityGuard triggered on violation (onViolation=route_dlq, condition="current.invoice_finalized != true")
-Summary: 3 passed, 2 failed, 0 unverified, 1 skipped (339ms)
+MID_COMPENSATE_CRASH_RECOVERY    FAIL      162ms  target state NOT restored after compensation crash recovery: S0={"prior_balance":-13500} S1={"prior_balance":-18000} S2={"prior_balance":-18000}
+GUARD_OR_GATE_BOUNDARY           SKIP        0ms  cannot inject live guard-triggering target state without setup hook
+Summary: 1 passed, 3 failed, 0 unverified, 2 skipped (268ms)
 
 Leftovers Report: demo.stripe.customer_balance.credit (reason=RESIDUAL_STATE_AFTER_UNDO)
   What was undone:
     - (none confirmed)
   What is left over:
     - Residual $.prior_balance: expected 0, still -4500
+    - Residual $.prior_balance: expected -13500, still -18000
 
 [2/2] Testing fixed idempotent undo (all 6 fault phases)...
 Sagad Fault Verification Report: demo.stripe.customer_balance.credit (mode=manifest)
 PHASE                            STATUS     TIME  DETAIL
-HAPPY_PATH_ROUNDTRIP             PASS       87ms  verified S0={"prior_balance":0} -> S1={"prior_balance":-4500} -> S2={"prior_balance":0} (COMPENSATED)
-CLIENT_RETRY_DEDUP               PASS       85ms  retry deduped (step_seq=1, S1==S1_retry={"prior_balance":-4500}, restored S2={"prior_balance":0})
-MID_FORWARD_TIMEOUT_UNKNOWN      PASS       64ms  dropped response entered UNKNOWN and failed safe (PARTIALLY_COMPENSATED, dlq=1, S2={"prior_balance":-4500})
+HAPPY_PATH_ROUNDTRIP             PASS       39ms  verified S0={"prior_balance":0} -> S1={"prior_balance":-4500} -> S2={"prior_balance":0} (COMPENSATED)
+CLIENT_RETRY_DEDUP               PASS       38ms  retry deduped (step_seq=1, S1==S1_retry={"prior_balance":-4500}, restored S2={"prior_balance":0})
+MID_FORWARD_TIMEOUT_UNKNOWN      PASS       30ms  dropped response entered UNKNOWN and failed safe (PARTIALLY_COMPENSATED, dlq=1, S2={"prior_balance":-4500})
 CONCURRENT_DRIFT_CAS             SKIP        0ms  no --drift-hook supplied for external state mutation
-MID_COMPENSATE_CRASH_RECOVERY    PASS       81ms  compensation crash handled safely (status=COMPENSATED, dlq=0)
-GUARD_OR_GATE_BOUNDARY           PASS        0ms  reversibilityGuard triggered on violation (onViolation=route_dlq, condition="current.invoice_finalized != true")
-Summary: 5 passed, 0 failed, 0 unverified, 1 skipped (317ms)
+MID_COMPENSATE_CRASH_RECOVERY    PASS       87ms  compensation crash recovered safely S0={"prior_balance":-4500} -> S1={"prior_balance":-9000} -> S2={"prior_balance":-4500} (status=COMPENSATED, dlq=0)
+GUARD_OR_GATE_BOUNDARY           SKIP        0ms  cannot inject live guard-triggering target state without setup hook
+Summary: 4 passed, 0 failed, 0 unverified, 2 skipped (194ms)
 ```
 
 ---
@@ -99,7 +98,7 @@ sagactl watch report --db sagad-watch.db --since 7d
 ## Add to GitHub Actions in 5 Lines
 
 ```yaml
-- uses: ArulSrivastva/Sagad@v0.3.1
+- uses: ArulSrivastva/Sagad@v0.3.2
   with:
     manifests: compensators/
     verify-manifest: compensators/stripe/customer_balance_credit.yaml
@@ -174,6 +173,6 @@ For full daemon configuration (`undo_preflight`, `undoable_until`, `sagactl tool
 
 ## Contributing & License
 
-Contributions are welcome via open tiered issues (`level-1`, `level-2`, `level-3`). Comment to get assigned before opening a PR; unsolicited typo/formatting PRs are closed without points. See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`SECURITY.md`](SECURITY.md).
+Contributions are welcome via open issues and pull requests. Please comment on an open issue to align on scope before starting work; maintainers focus review on substantive changes described clearly in the PR template. See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`SECURITY.md`](SECURITY.md).
 
-The Sagad core engine (`cmd/`, `packages/core/`, `schemas/`, `compensators/`, `proto/`, and `sdks/`) is licensed under the **Apache License 2.0** (see [`LICENSE`](LICENSE)).
+All files in this repository are licensed under the **Apache License 2.0** (see [`LICENSE`](LICENSE)).

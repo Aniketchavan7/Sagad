@@ -34,6 +34,7 @@ func newVerifyCmd() *cobra.Command {
 		controlProbeCmd  string
 		concurrentActCmd string
 		leftoversOut     string
+		junitOut         string
 		ignoreFieldsRaw  string
 		settleMs         int
 		cmdTimeout       time.Duration
@@ -173,6 +174,19 @@ func newVerifyCmd() *cobra.Command {
 					return fmt.Errorf("write leftovers-out %s: %w", leftoversOut, err)
 				}
 			}
+			if junitOut != "" {
+				jb, jErr := report.FormatJUnit()
+				if jErr != nil {
+					return fmt.Errorf("format junit-out: %w", jErr)
+				}
+				cleanJUnit := filepath.Clean(junitOut)
+				if mkErr := os.MkdirAll(filepath.Dir(cleanJUnit), 0o750); mkErr != nil {
+					return fmt.Errorf("prepare junit-out dir %s: %w", cleanJUnit, mkErr)
+				}
+				if jErr := os.WriteFile(cleanJUnit, jb, 0o600); jErr != nil {
+					return fmt.Errorf("write junit-out %s: %w", junitOut, jErr)
+				}
+			}
 			switch {
 			case asJSON:
 				b, err := report.FormatJSON()
@@ -233,6 +247,7 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&torture, "nastier", false, "Alias for --torture")
 	cmd.Flags().Int64Var(&seed, "seed", 1, "Deterministic PRNG seed for ODD_INPUTS_AND_CHAINS")
 	cmd.Flags().StringVar(&leftoversOut, "leftovers-out", "", "Optional path to write JSON Leftovers Report when residual state or side-effects remain")
+	cmd.Flags().StringVar(&junitOut, "junit-out", "", "Optional path to write JUnit XML report alongside stdout output")
 	cmd.Flags().StringVar(&ignoreFieldsRaw, "ignore-fields", "", "Comma-separated JSON keys or dot-paths to ignore during S0/S1/S2 comparison (script mode)")
 	cmd.Flags().IntVar(&settleMs, "settle-ms", 0, "Wait milliseconds before probing S1/S2 for eventually consistent APIs (script mode)")
 	cmd.Flags().DurationVar(&cmdTimeout, "timeout", 30*time.Second, "Per-command execution timeout (script mode)")
