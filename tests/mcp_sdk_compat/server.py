@@ -1,24 +1,36 @@
-"""Real official Python MCP SDK Streamable HTTP compatibility server (JSON and SSE modes)."""
+"""Real official Python MCP SDK Streamable HTTP compatibility server (supports mcp 1.x & 2.x)."""
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.metadata
+import inspect
 import threading
 from typing import Any
 
 import uvicorn
-from mcp.server.fastmcp import FastMCP
+
+try:
+    from mcp.server.mcpserver import MCPServer as _ServerClass  # mcp 2.x
+    _MCP_IS_V2 = True
+except ImportError:
+    from mcp.server.fastmcp import FastMCP as _ServerClass  # type: ignore[no-redef]  # mcp 1.x
+    _MCP_IS_V2 = False
 
 
-def build_server(json_response: bool) -> tuple[FastMCP, dict[str, int]]:
+def build_server(name: str, json_response: bool) -> tuple[Any, Any, dict[str, int]]:
+    """Build a stateful official MCP SDK server and ASGI app for both mcp 1.x and 2.x."""
     state = {"balance": 0}
     lock = threading.Lock()
-    mcp = FastMCP(
-        "sagad-official-mcp-compat",
-        json_response=json_response,
-        stateless_http=False,
-    )
+
+    init_params = inspect.signature(_ServerClass.__init__).parameters
+    ctor_kwargs: dict[str, Any] = {}
+    if "json_response" in init_params:
+        ctor_kwargs["json_response"] = json_response
+    if "stateless_http" in init_params:
+        ctor_kwargs["stateless_http"] = False
+    mcp = _ServerClass(name, **ctor_kwargs)
 
     @mcp.tool()
     def probe_credit(amount: int = 0) -> dict[str, Any]:
@@ -46,7 +58,32 @@ def build_server(json_response: bool) -> tuple[FastMCP, dict[str, int]]:
         with lock:
             return {"balance": state["balance"], "reverted": True}
 
-    return mcp, state
+    app_fn = mcp.streamable_http_app
+    app_params = inspect.signature(app_fn).parameters
+    app_kwargs: dict[str, Any] = {}
+    if "json_response" in app_params:
+        app_kwargs["json_response"] = json_response
+    if "stateless_http" in app_params:
+        app_kwargs["stateless_http"] = False
+    if "streamable_http_path" in app_params:
+        app_kwargs["streamable_http_path"] = "/mcp"
+    app = app_fn(**app_kwargs)
+
+    route_paths = {getattr(r, "path", "") for r in getattr(app, "routes", [])}
+    if "/mcp" not in route_paths:
+        from starlette.applications import Starlette
+        from starlette.routing import Mount
+
+        if hasattr(mcp, "session_manager"):
+            @contextlib.asynccontextmanager
+            async def _lifespan(_app: Any):  # type: ignore[no-untyped-def]
+                async with mcp.session_manager.run():
+                    yield
+            app = Starlette(routes=[Mount("/mcp", app=app)], lifespan=_lifespan)
+        else:
+            app = Starlette(routes=[Mount("/mcp", app=app)])
+
+    return mcp, app, state
 
 
 def main() -> None:
@@ -60,10 +97,9 @@ def main() -> None:
         ver = importlib.metadata.version("mcp")
     except Exception:
         ver = "unknown"
-    print(f"official_mcp_sdk_version={ver} json_response={args.json_response}", flush=True)
+    print(f"official_mcp_sdk_version={ver} mcp_v2={_MCP_IS_V2} json_response={args.json_response}", flush=True)
 
-    mcp, _ = build_server(json_response=args.json_response)
-    app = mcp.streamable_http_app()
+    _, app, _ = build_server("sagad-official-mcp-compat", json_response=args.json_response)
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
 

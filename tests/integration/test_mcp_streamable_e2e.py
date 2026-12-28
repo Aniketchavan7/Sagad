@@ -9,6 +9,8 @@ Proves both:
 
 from __future__ import annotations
 
+import contextlib
+import inspect
 import json
 import os
 import socket
@@ -22,7 +24,11 @@ from typing import Any
 
 import httpx
 import uvicorn
-from mcp.server.fastmcp import FastMCP
+
+try:
+    from mcp.server.mcpserver import MCPServer as _ServerClass  # mcp 2.x
+except ImportError:
+    from mcp.server.fastmcp import FastMCP as _ServerClass  # type: ignore[no-redef]  # mcp 1.x
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -36,7 +42,13 @@ def _find_free_port() -> int:
 def _start_fastmcp_server(port: int) -> tuple[dict[str, int], uvicorn.Server, threading.Thread]:
     state = {"balance": 0}
     lock = threading.Lock()
-    mcp = FastMCP("sagad-e2e-bank", json_response=False, stateless_http=False)
+    init_params = inspect.signature(_ServerClass.__init__).parameters
+    ctor_kwargs: dict[str, Any] = {}
+    if "json_response" in init_params:
+        ctor_kwargs["json_response"] = False
+    if "stateless_http" in init_params:
+        ctor_kwargs["stateless_http"] = False
+    mcp = _ServerClass("sagad-e2e-bank", **ctor_kwargs)
 
     @mcp.tool()
     def acct_get(amount_cents: int = 0) -> dict[str, Any]:
@@ -64,7 +76,30 @@ def _start_fastmcp_server(port: int) -> tuple[dict[str, int], uvicorn.Server, th
         with lock:
             return {"balance": state["balance"], "reverted": True}
 
-    app = mcp.streamable_http_app()
+    app_fn = mcp.streamable_http_app
+    app_params = inspect.signature(app_fn).parameters
+    app_kwargs: dict[str, Any] = {}
+    if "json_response" in app_params:
+        app_kwargs["json_response"] = False
+    if "stateless_http" in app_params:
+        app_kwargs["stateless_http"] = False
+    if "streamable_http_path" in app_params:
+        app_kwargs["streamable_http_path"] = "/mcp"
+    app = app_fn(**app_kwargs)
+    route_paths = {getattr(r, "path", "") for r in getattr(app, "routes", [])}
+    if "/mcp" not in route_paths:
+        from starlette.applications import Starlette
+        from starlette.routing import Mount
+
+        if hasattr(mcp, "session_manager"):
+            @contextlib.asynccontextmanager
+            async def _lifespan(_app: Any):  # type: ignore[no-untyped-def]
+                async with mcp.session_manager.run():
+                    yield
+            app = Starlette(routes=[Mount("/mcp", app=app)], lifespan=_lifespan)
+        else:
+            app = Starlette(routes=[Mount("/mcp", app=app)])
+
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
