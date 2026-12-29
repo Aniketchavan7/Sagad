@@ -4,8 +4,8 @@ Thank you for contributing to Sagad.
 
 ## Issue Assignment & Quality Policy (Strictly Enforced)
 
-1. **Get assigned before opening a PR.** Comment on an existing issue and wait for a maintainer to assign you before starting work. Unassigned PRs will be closed without review.
-2. **No unsolicited typo, formatting, or cosmetic PRs.** Pull requests that only fix minor typos, whitespace, or style without solving an assigned issue will be **closed without points or credit**.
+1. **Start from an issue before opening a PR.** Comment on an open issue to align on scope before starting implementation so duplicate work is avoided.
+2. **Focus on substantive changes.** Please bundle minor copy fixes alongside meaningful bugfixes or feature work rather than opening standalone formatting or whitespace PRs; maintainers will politely close low-signal drive-by PRs.
 3. **All 5 CI checks must pass.** Every PR must be green across `lint-and-boundary`, `test-unit-race`, `test-python-sdk`, `test-quickstart-e2e`, and `test-verify-harness`.
 4. **Explain *why* your change works.** PR descriptions must clearly explain the root cause or design choice, why the fix/feature works, and include real test output.
 

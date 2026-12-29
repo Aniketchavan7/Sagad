@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -36,6 +35,8 @@ type Options struct {
 	PostgresDSN      string
 	StripeTestKeyEnv string
 	DriftHook        string
+	GuardSetupHook   string
+	CompensationRule string
 	// Standalone MCP tool-pair mode fields.
 	MCPURL     string
 	ActionTool string
@@ -131,6 +132,9 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 	}
 	r := runner.NewRunner(fallbackSecretProvider{overrides: secretMap})
 	r.RegisterDriver(ocs.DriverHTTP, runner.NewHTTPDriver(runner.HTTPDriverConfig{AllowPrivateNetwork: true}))
+	mcpDriver := runner.NewMCPDriver(runner.HTTPDriverConfig{AllowPrivateNetwork: true})
+	defer func() { _ = mcpDriver.Close() }()
+	r.RegisterDriver(ocs.DriverMCP, mcpDriver)
 
 	var pgPool *pgxpool.Pool
 	if testManifest.Spec.Driver == ocs.DriverPostgres {
@@ -211,7 +215,11 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 		return string(raw), nil
 	}
 
-	// Phase 1: HAPPY_PATH_ROUNDTRIP (3-point target state probe: S0 -> S1 != S0 -> S2 == S0)
+	// Phase 1: HAPPY_PATH_ROUNDTRIP (3-point target state probe: S0 -> S1 != S0 -> S2 == S0 or compensated)
+	compRule := strings.TrimSpace(opts.CompensationRule)
+	if compRule == "" {
+		compRule = strings.TrimSpace(testManifest.Spec.CompensationAssert)
+	}
 	report.Phases = append(report.Phases, runTimedPhase(PhaseHappyPathRoundtrip, func() (PhaseStatus, string, string, string) {
 		if testManifest.Spec.Reversibility == ocs.ReversibilityIrreversible {
 			return StatusSkip, "irreversible tool requires human gate (covered by GUARD_OR_GATE_BOUNDARY)", "", ""
@@ -261,6 +269,11 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 		if s2 != s0 {
 			_, s0Val := ParseNormalizedState(s0, opts.IgnoreFields)
 			_, s2Val := ParseNormalizedState(s2, opts.IgnoreFields)
+			if compRule != "" {
+				if ok, compMsg, cErr := evalCompensationRule(compRule, s0Val, s2Val); cErr == nil && ok {
+					return StatusPass, fmt.Sprintf("verified COMPENSATED via offsetting entry (%s): S0=%s -> S1=%s -> S2=%s", compMsg, s0, s1, s2), s0, s2
+				}
+			}
 			diffs, _ := ComputeStateDiffs(s0Val, s2Val, s0, s2)
 			if report.Leftovers == nil {
 				report.Leftovers = &leftovers.Report{Target: testManifest.Metadata.Name, ReasonCode: "RESIDUAL_STATE_AFTER_UNDO"}
@@ -271,6 +284,19 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 		}
 		return StatusPass, fmt.Sprintf("verified S0=%s -> S1=%s -> S2=%s (COMPENSATED)", s0, s1, s2), s0, s2
 	}))
+	if n := len(report.Phases); n > 0 && report.Phases[n-1].Phase == PhaseHappyPathRoundtrip {
+		p := &report.Phases[n-1]
+		switch {
+		case p.Status == StatusPass && strings.Contains(p.Detail, "verified COMPENSATED via offsetting entry"):
+			p.EffectClass = EffectCompensated
+		case p.Status == StatusPass:
+			p.EffectClass = EffectRestored
+		case p.Status == StatusFail:
+			p.EffectClass = EffectLeftOver
+		case testManifest.Spec.Reversibility == ocs.ReversibilityIrreversible:
+			p.EffectClass = EffectIrreversible
+		}
+	}
 
 	// Phase 2: CLIENT_RETRY_DEDUP (send duplicate call with identical key + verify target applied once)
 	report.Phases = append(report.Phases, runTimedPhase(PhaseClientRetryDedup, func() (PhaseStatus, string, string, string) {
@@ -465,24 +491,82 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 		if proxy == nil || testManifest.Spec.Reversibility == ocs.ReversibilityIrreversible {
 			return StatusSkip, "requires HTTP target URL fault proxy and reversible tool", "", ""
 		}
+		if testManifest.Spec.Preflight == nil {
+			return StatusUnverified, "no preflight state probe configured; cannot verify compensation crash recovery", "", ""
+		}
 		runID := fmt.Sprintf("verify_comp_crash_%d", time.Now().UnixNano())
-		if _, err := exec.ExecuteToolCall(ctx, gateway.CallRequest{
+		s0, err := probeState(runID, 0, nil, true)
+		if err != nil {
+			return StatusFail, fmt.Sprintf("baseline probe S0 failed: %v", err), "", ""
+		}
+		res, err := exec.ExecuteToolCall(ctx, gateway.CallRequest{
 			RunID:    runID,
 			AgentID:  "verifier",
 			ToolName: testManifest.Metadata.Name,
 			Input:    opts.Input,
-		}); err != nil {
-			return StatusFail, fmt.Sprintf("forward failed: %v", err), "", ""
-		}
-		proxy.dropNextComp.Store(true)
-		rb, err := exec.RollbackRun(ctx, runID, "verifier", "simulate comp crash")
+		})
 		if err != nil {
-			return StatusFail, fmt.Sprintf("rollback failed: %v", err), "", ""
+			return StatusFail, fmt.Sprintf("forward failed: %v", err), s0, ""
 		}
-		if rb.Status != string(saga.RunCompensated) && rb.Status != string(saga.RunPartiallyCompensated) {
-			return StatusFail, fmt.Sprintf("unexpected rollback status %s", rb.Status), "", ""
+		fwdOut := res.Extracted
+		s1, err := probeState(runID, 1, fwdOut, false)
+		if err != nil {
+			return StatusFail, fmt.Sprintf("post-forward probe S1 failed: %v", err), s0, ""
 		}
-		return StatusPass, fmt.Sprintf("compensation crash handled safely (status=%s, dlq=%d)", rb.Status, rb.DlqCount), "", ""
+		if s1 == s0 {
+			return StatusFail, fmt.Sprintf("forward did not mutate target state: S0=%s S1=%s", s0, s1), s0, s1
+		}
+
+		// Simulate a mid-compensation daemon crash: acquire a short lease, enter
+		// COMPENSATING, let the lease expire, arm dropNextComp, then run reaper recovery.
+		var fwdStep *ledger.Step
+		_ = store.WithTx(ctx, func(tx ledger.Tx) error {
+			fwdStep, _ = tx.GetStep(ctx, runID, res.StepSeq)
+			return nil
+		})
+		if fwdStep == nil {
+			return StatusFail, "missing step row before crash simulation", s0, s1
+		}
+		if err := coord.AcquireLease(ctx, runID, res.StepSeq, "crashed-worker", 1*time.Millisecond); err != nil {
+			return StatusFail, fmt.Sprintf("acquire crash lease failed: %v", err), s0, s1
+		}
+		if err := coord.TransitionStep(ctx, runID, res.StepSeq, saga.StateCompensating, fwdStep.OutputJSON); err != nil {
+			return StatusFail, fmt.Sprintf("transition to COMPENSATING failed: %v", err), s0, s1
+		}
+		time.Sleep(40 * time.Millisecond)
+
+		proxy.dropNextComp.Store(true)
+		if err := exec.ReapExpiredLeases(ctx); err != nil {
+			proxy.dropNextComp.Store(false)
+			return StatusFail, fmt.Sprintf("lease reap crash recovery failed: %v", err), s0, s1
+		}
+		proxy.dropNextComp.Store(false)
+
+		rb, err := exec.RollbackRun(ctx, runID, "verifier", "finalize comp crash recovery")
+		if err != nil {
+			return StatusFail, fmt.Sprintf("post-recovery rollback failed: %v", err), s0, s1
+		}
+		s2, err := probeState(runID, 2, fwdOut, false)
+		if err != nil {
+			return StatusFail, fmt.Sprintf("post-recovery probe S2 failed: %v", err), s0, s1
+		}
+		if rb.Status != string(saga.RunCompensated) || rb.DlqCount > 0 {
+			if rb.Leftovers != nil && !rb.Leftovers.IsEmpty() {
+				report.Leftovers = rb.Leftovers
+			}
+			return StatusFail, fmt.Sprintf("compensation crash recovery did not complete cleanly (status=%s, dlq=%d, S0=%s, S2=%s)", rb.Status, rb.DlqCount, s0, s2), s0, s2
+		}
+		if s2 != s0 {
+			_, s0Val := ParseNormalizedState(s0, opts.IgnoreFields)
+			_, s2Val := ParseNormalizedState(s2, opts.IgnoreFields)
+			diffs, _ := ComputeStateDiffs(s0Val, s2Val, s0, s2)
+			if report.Leftovers == nil {
+				report.Leftovers = &leftovers.Report{Target: testManifest.Metadata.Name, ReasonCode: "RESIDUAL_STATE_AFTER_UNDO"}
+			}
+			report.Leftovers.ResidualDiffs = append(report.Leftovers.ResidualDiffs, diffs...)
+			return StatusFail, fmt.Sprintf("target state NOT restored after compensation crash recovery: S0=%s S1=%s S2=%s", s0, s1, s2), s0, s2
+		}
+		return StatusPass, fmt.Sprintf("compensation crash recovered safely S0=%s -> S1=%s -> S2=%s (status=%s, dlq=%d)", s0, s1, s2, rb.Status, rb.DlqCount), s0, s2
 	}))
 
 	// Phase 6: GUARD_OR_GATE_BOUNDARY
@@ -490,6 +574,14 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 		switch {
 		case testManifest.Spec.Reversibility == ocs.ReversibilityIrreversible:
 			runID := fmt.Sprintf("verify_gate_%d", time.Now().UnixNano())
+			var s0 string
+			if testManifest.Spec.Preflight != nil {
+				var pErr error
+				s0, pErr = probeState(runID, 0, nil, true)
+				if pErr != nil {
+					return StatusFail, fmt.Sprintf("baseline probe S0 before gate failed: %v", pErr), "", ""
+				}
+			}
 			_, err := exec.ExecuteToolCall(ctx, gateway.CallRequest{
 				RunID:    runID,
 				AgentID:  "verifier",
@@ -498,21 +590,69 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 			})
 			var ge *gateway.GateError
 			if !errors.As(err, &ge) {
-				return StatusFail, fmt.Sprintf("expected AWAITING_GATE, got %v", err), "", ""
+				return StatusFail, fmt.Sprintf("expected AWAITING_GATE, got %v", err), s0, ""
+			}
+			var sAfter string
+			if testManifest.Spec.Preflight != nil && !createResource {
+				var aErr error
+				sAfter, aErr = probeState(runID, 1, nil, true)
+				if aErr != nil {
+					return StatusFail, fmt.Sprintf("post-gate probe failed: %v", aErr), s0, ""
+				}
+				if sAfter != s0 {
+					return StatusFail, fmt.Sprintf("gated call mutated target state while AWAITING_GATE: S0=%s S_after=%s", s0, sAfter), s0, sAfter
+				}
 			}
 			rb, rbErr := exec.RollbackRun(ctx, runID, "verifier", "gate boundary")
 			if rbErr != nil {
-				return StatusFail, fmt.Sprintf("rollback failed: %v", rbErr), "", ""
+				return StatusFail, fmt.Sprintf("rollback failed: %v", rbErr), s0, sAfter
 			}
-			return StatusPass, fmt.Sprintf("irreversible tool paused at AWAITING_GATE (rollback=%s)", rb.Status), "", ""
+			return StatusPass, fmt.Sprintf("irreversible tool paused at AWAITING_GATE with zero target mutation (rollback=%s)", rb.Status), s0, sAfter
 
 		case testManifest.Spec.ReversibilityGuard != nil:
-			g := testManifest.Spec.ReversibilityGuard
-			ok, gErr := runner.EvalConditionExpression(g.Condition, map[string]any{"invoice_finalized": true}, nil, nil)
-			if gErr == nil && !ok {
-				return StatusPass, fmt.Sprintf("reversibilityGuard triggered on violation (onViolation=%s, condition=%q)", g.OnViolation, g.Condition), "", ""
+			if strings.TrimSpace(opts.GuardSetupHook) == "" {
+				return StatusSkip, "no --guard-setup-hook configured to place live target into guard-blocking state", "", ""
 			}
-			return StatusSkip, fmt.Sprintf("reversibilityGuard %q could not be synthetically violated (no matching trigger field)", g.Condition), "", ""
+			if testManifest.Spec.Preflight == nil {
+				return StatusUnverified, "no preflight state probe configured; cannot verify live guard boundary", "", ""
+			}
+			runID := fmt.Sprintf("verify_guard_%d", time.Now().UnixNano())
+			s0, err := probeState(runID, 0, nil, true)
+			if err != nil {
+				return StatusFail, fmt.Sprintf("baseline probe S0 failed: %v", err), "", ""
+			}
+			res, err := exec.ExecuteToolCall(ctx, gateway.CallRequest{
+				RunID:    runID,
+				AgentID:  "verifier",
+				ToolName: testManifest.Metadata.Name,
+				Input:    opts.Input,
+			})
+			if err != nil {
+				return StatusFail, fmt.Sprintf("forward before guard hook failed: %v", err), s0, ""
+			}
+			fwdOut := res.Extracted
+			if hErr := runDriftHook(ctx, opts.GuardSetupHook); hErr != nil {
+				return StatusFail, fmt.Sprintf("guard setup hook failed: %v", hErr), s0, ""
+			}
+			sGuard, err := probeState(runID, 1, fwdOut, false)
+			if err != nil {
+				return StatusFail, fmt.Sprintf("guard-state probe failed: %v", err), s0, ""
+			}
+			rb, rbErr := exec.RollbackRun(ctx, runID, "verifier", "live guard boundary")
+			if rbErr != nil {
+				return StatusFail, fmt.Sprintf("rollback failed during guard check: %v", rbErr), sGuard, ""
+			}
+			sAfter, err := probeState(runID, 2, fwdOut, false)
+			if err != nil {
+				return StatusFail, fmt.Sprintf("post-guard probe failed: %v", err), sGuard, ""
+			}
+			if rb.Status != string(saga.RunPartiallyCompensated) || rb.DlqCount < 1 {
+				return StatusFail, fmt.Sprintf("reversibilityGuard did not block rollback (got status=%s, dlq=%d, S_after=%s)", rb.Status, rb.DlqCount, sAfter), sGuard, sAfter
+			}
+			if sAfter != sGuard {
+				return StatusFail, fmt.Sprintf("target state changed despite reversibilityGuard violation: S_guard=%s S_after=%s", sGuard, sAfter), sGuard, sAfter
+			}
+			return StatusPass, fmt.Sprintf("live reversibilityGuard blocked unsafe undo (status=%s, dlq=%d, unchanged=%s)", rb.Status, rb.DlqCount, sAfter), sGuard, sAfter
 
 		default:
 			return StatusSkip, "no guard or gate configured on manifest", "", ""
@@ -557,11 +697,31 @@ func runMCPMode(ctx context.Context, opts Options) (*Report, error) {
 	}
 	report := &Report{ToolName: opts.ActionTool, Mode: ModeMCP}
 	client := &http.Client{Timeout: 10 * time.Second}
+	sessionID, protocolVer, _ := runner.DoMCPStreamableHandshake(ctx, client, opts.MCPURL, nil, "sagactl-verify")
+	if sessionID != "" {
+		defer func() {
+			dCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if dReq, dErr := http.NewRequestWithContext(dCtx, http.MethodDelete, opts.MCPURL, nil); dErr == nil {
+				dReq.Header.Set("Mcp-Session-Id", sessionID)
+				if protocolVer != "" {
+					dReq.Header.Set("MCP-Protocol-Version", protocolVer)
+				}
+				if dResp, doErr := client.Do(dReq); doErr == nil {
+					_, _ = io.Copy(io.Discard, io.LimitReader(dResp.Body, 4*1024))
+					_ = dResp.Body.Close()
+				}
+			}
+		}()
+	}
+	var nextID int64
 
 	callTool := func(name string, args map[string]any) (map[string]any, error) {
+		nextID++
+		reqID := nextID
 		body, _ := json.Marshal(map[string]any{
 			"jsonrpc": "2.0",
-			"id":      1,
+			"id":      reqID,
 			"method":  "tools/call",
 			"params":  map[string]any{"name": name, "arguments": args},
 		})
@@ -570,29 +730,43 @@ func runMCPMode(ctx context.Context, opts Options) (*Report, error) {
 			return nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		if sessionID != "" {
+			req.Header.Set("Mcp-Session-Id", sessionID)
+			if protocolVer != "" {
+				req.Header.Set("MCP-Protocol-Version", protocolVer)
+			}
+		}
 		resp, err := client.Do(req)
 		if err != nil {
 			return nil, err
 		}
 		defer func() { _ = resp.Body.Close() }()
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		const maxMCPReadBytes = 4 << 20
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxMCPReadBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(raw) > maxMCPReadBytes {
+			return nil, fmt.Errorf("mcp response exceeded %d byte limit", maxMCPReadBytes)
+		}
 		if resp.StatusCode >= 400 {
 			return nil, fmt.Errorf("mcp HTTP %d: %s", resp.StatusCode, string(raw))
 		}
-		var out map[string]any
-		if err := json.Unmarshal(raw, &out); err != nil {
-			return nil, err
+		env, parseErr := runner.ParseMCPHTTPResponse(resp.Header.Get("Content-Type"), raw, reqID)
+		if parseErr != nil {
+			return nil, parseErr
 		}
-		if errObj, ok := out["error"]; ok && errObj != nil {
-			return nil, fmt.Errorf("mcp error: %v", errObj)
+		if env.Error != nil {
+			return nil, fmt.Errorf("mcp error %d: %s", env.Error.Code, env.Error.Message)
 		}
-		if res, ok := out["result"].(map[string]any); ok {
-			if isErr, _ := res["isError"].(bool); isErr {
-				return nil, fmt.Errorf("mcp tool %q returned isError=true: %v", name, res["content"])
+		if env.Result != nil {
+			if isErr, _ := env.Result["isError"].(bool); isErr {
+				return nil, fmt.Errorf("mcp tool %q returned isError=true: %v", name, env.Result["content"])
 			}
-			return res, nil
+			return env.Result, nil
 		}
-		return out, nil
+		return map[string]any{}, nil
 	}
 
 	report.Phases = append(report.Phases, runTimedPhase(PhaseHappyPathRoundtrip, func() (PhaseStatus, string, string, string) {
@@ -665,16 +839,11 @@ func runTimedPhase(name PhaseName, fn func() (PhaseStatus, string, string, strin
 }
 
 func runDriftHook(ctx context.Context, rawCmd string) error {
-	parts := strings.Fields(rawCmd)
-	if len(parts) == 0 {
+	if strings.TrimSpace(rawCmd) == "" {
 		return nil
 	}
-	cmd := exec.CommandContext(ctx, parts[0], parts[1:]...)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
-	}
-	return nil
+	_, _, err := runSubprocess(ctx, 15*time.Second, rawCmd, os.Environ())
+	return err
 }
 
 func cloneManifestWithTarget(m *ocs.Manifest, targetURL string) *ocs.Manifest {

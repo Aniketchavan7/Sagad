@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
+	"github.com/ArulSrivastva/Sagad/packages/core/runner"
 	"gopkg.in/yaml.v3"
 )
 
@@ -79,10 +80,12 @@ func ListUpstreamTools(ctx context.Context, mcpURL string, allowPrivate bool, cu
 			return nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("MCP-Protocol-Version", "2026-07-28")
-		req.Header.Set("Mcp-Method", method)
+		req.Header.Set("Accept", "application/json, text/event-stream")
 		if sessionID != "" {
 			req.Header.Set("Mcp-Session-Id", sessionID)
+		} else {
+			req.Header.Set("MCP-Protocol-Version", "2026-07-28")
+			req.Header.Set("Mcp-Method", method)
 		}
 		resp, err := client.Do(req)
 		if err != nil {
@@ -99,15 +102,9 @@ func ListUpstreamTools(ctx context.Context, mcpURL string, allowPrivate bool, cu
 		if resp.StatusCode >= 400 {
 			return nil, fmt.Errorf("draft: %s returned HTTP %d: %s", method, resp.StatusCode, strings.TrimSpace(string(body)))
 		}
-		var env struct {
-			Result map[string]any `json:"result"`
-			Error  *struct {
-				Code    int    `json:"code"`
-				Message string `json:"message"`
-			} `json:"error"`
-		}
-		if err := json.Unmarshal(body, &env); err != nil {
-			return nil, fmt.Errorf("draft: decode %s response: %w", method, err)
+		env, pErr := runner.ParseMCPHTTPResponse(resp.Header.Get("Content-Type"), body, 1)
+		if pErr != nil {
+			return nil, fmt.Errorf("draft: decode %s response: %w", method, pErr)
 		}
 		if env.Error != nil {
 			return nil, fmt.Errorf("draft: %s RPC error %d: %s", method, env.Error.Code, env.Error.Message)
@@ -115,15 +112,12 @@ func ListUpstreamTools(ctx context.Context, mcpURL string, allowPrivate bool, cu
 		return env.Result, nil
 	}
 
-	// Best-effort handshake: try 2026-07-28 server/discover, fall back to legacy initialize.
-	if _, err := callRPC("server/discover", nil); err != nil {
-		if _, initErr := callRPC("initialize", map[string]any{
-			"protocolVersion": "2025-11-25",
-			"capabilities":    map[string]any{},
-			"clientInfo":      map[string]any{"name": "sagactl-draft", "version": "0.1.0"},
-		}); initErr != nil {
-			return nil, fmt.Errorf("draft: upstream handshake failed (%v; %v)", err, initErr)
-		}
+	// Best-effort handshake: try Streamable HTTP initialize + notifications/initialized,
+	// falling back to 2026-07-28 server/discover.
+	if sid, _, ok := runner.DoMCPStreamableHandshake(ctx, client, mcpURL, nil, "sagactl-draft"); ok {
+		sessionID = sid
+	} else if _, err := callRPC("server/discover", nil); err != nil {
+		return nil, fmt.Errorf("draft: upstream handshake failed (%v)", err)
 	}
 
 	res, err := callRPC("tools/list", nil)

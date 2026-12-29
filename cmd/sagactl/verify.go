@@ -24,6 +24,8 @@ func newVerifyCmd() *cobra.Command {
 		postgresDSN      string
 		stripeTestKeyEnv string
 		driftHook        string
+		guardSetupHook   string
+		compensationRule string
 		mcpURL           string
 		actionTool       string
 		undoTool         string
@@ -34,6 +36,7 @@ func newVerifyCmd() *cobra.Command {
 		controlProbeCmd  string
 		concurrentActCmd string
 		leftoversOut     string
+		junitOut         string
 		ignoreFieldsRaw  string
 		settleMs         int
 		cmdTimeout       time.Duration
@@ -128,6 +131,8 @@ func newVerifyCmd() *cobra.Command {
 				PostgresDSN:      postgresDSN,
 				StripeTestKeyEnv: stripeTestKeyEnv,
 				DriftHook:        driftHook,
+				GuardSetupHook:   guardSetupHook,
+				CompensationRule: compensationRule,
 				MCPURL:           mcpURL,
 				ActionTool:       actionTool,
 				UndoTool:         undoTool,
@@ -171,6 +176,19 @@ func newVerifyCmd() *cobra.Command {
 				}
 				if err := os.WriteFile(filepath.Clean(leftoversOut), loJSON, 0o600); err != nil {
 					return fmt.Errorf("write leftovers-out %s: %w", leftoversOut, err)
+				}
+			}
+			if junitOut != "" {
+				jb, jErr := report.FormatJUnit()
+				if jErr != nil {
+					return fmt.Errorf("format junit-out: %w", jErr)
+				}
+				cleanJUnit := filepath.Clean(junitOut)
+				if mkErr := os.MkdirAll(filepath.Dir(cleanJUnit), 0o750); mkErr != nil {
+					return fmt.Errorf("prepare junit-out dir %s: %w", cleanJUnit, mkErr)
+				}
+				if jErr := os.WriteFile(cleanJUnit, jb, 0o600); jErr != nil {
+					return fmt.Errorf("write junit-out %s: %w", junitOut, jErr)
 				}
 			}
 			switch {
@@ -220,6 +238,8 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().StringVar(&postgresDSN, "postgres-dsn", "", "PostgreSQL DSN for postgres manifests")
 	cmd.Flags().StringVar(&stripeTestKeyEnv, "stripe-test-key-env", "STRIPE_TEST_KEY", "Env var containing Stripe test-mode API key")
 	cmd.Flags().StringVar(&driftHook, "drift-hook", "", "Optional command run out-of-band to simulate drift during CONCURRENT_DRIFT_CAS")
+	cmd.Flags().StringVar(&guardSetupHook, "guard-setup-hook", "", "Optional command run to place live target into a reversibilityGuard-blocking state during GUARD_OR_GATE_BOUNDARY")
+	cmd.Flags().StringVar(&compensationRule, "compensation-rule", "", "Optional net-zero / compensating-entry predicate (e.g. '$.net_balance == 0 && $.has_reversal == true') accepted as COMPENSATED when S2 != S0")
 	cmd.Flags().StringVar(&mcpURL, "mcp-url", "", "Standalone upstream MCP endpoint URL (mcp mode)")
 	cmd.Flags().StringVar(&actionTool, "action-tool", "", "Action tool name (mcp mode)")
 	cmd.Flags().StringVar(&undoTool, "undo-tool", "", "Undo tool name (mcp mode)")
@@ -233,6 +253,7 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&torture, "nastier", false, "Alias for --torture")
 	cmd.Flags().Int64Var(&seed, "seed", 1, "Deterministic PRNG seed for ODD_INPUTS_AND_CHAINS")
 	cmd.Flags().StringVar(&leftoversOut, "leftovers-out", "", "Optional path to write JSON Leftovers Report when residual state or side-effects remain")
+	cmd.Flags().StringVar(&junitOut, "junit-out", "", "Optional path to write JUnit XML report alongside stdout output")
 	cmd.Flags().StringVar(&ignoreFieldsRaw, "ignore-fields", "", "Comma-separated JSON keys or dot-paths to ignore during S0/S1/S2 comparison (script mode)")
 	cmd.Flags().IntVar(&settleMs, "settle-ms", 0, "Wait milliseconds before probing S1/S2 for eventually consistent APIs (script mode)")
 	cmd.Flags().DurationVar(&cmdTimeout, "timeout", 30*time.Second, "Per-command execution timeout (script mode)")

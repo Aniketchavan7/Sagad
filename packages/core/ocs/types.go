@@ -68,6 +68,7 @@ type Spec struct {
 	Compensate              *Operation            `json:"compensate,omitempty" yaml:"compensate,omitempty"`
 	DriftCheck              *DriftCheck           `json:"driftCheck,omitempty" yaml:"driftCheck,omitempty"`
 	ReversibilityGuard      *ReversibilityGuard   `json:"reversibilityGuard,omitempty" yaml:"reversibilityGuard,omitempty"`
+	CompensationAssert      string                `json:"compensation_assert,omitempty" yaml:"compensation_assert,omitempty"`
 	UndoPreflight           *UndoPreflightConfig  `json:"undo_preflight,omitempty" yaml:"undo_preflight,omitempty"`
 	UndoableUntil           *UndoableUntilConfig  `json:"undoable_until,omitempty" yaml:"undoable_until,omitempty"`
 	Leftovers               []LeftoverDeclaration `json:"leftovers,omitempty" yaml:"leftovers,omitempty"`
@@ -157,10 +158,11 @@ type Operation struct {
 	BodyTemplate string            `json:"bodyTemplate,omitempty" yaml:"bodyTemplate,omitempty"`
 	SQL               string            `json:"sql,omitempty" yaml:"sql,omitempty"`
 	Params            []string          `json:"params,omitempty" yaml:"params,omitempty"`
-	ServerURL         string            `json:"serverUrl,omitempty" yaml:"serverUrl,omitempty"`
-	ToolName          string            `json:"toolName,omitempty" yaml:"toolName,omitempty"`
-	ArgumentsTemplate string            `json:"argumentsTemplate,omitempty" yaml:"argumentsTemplate,omitempty"`
-	Extract           map[string]string `json:"extract,omitempty" yaml:"extract,omitempty"`
+	ServerURL                 string            `json:"serverUrl,omitempty" yaml:"serverUrl,omitempty"`
+	ToolName                  string            `json:"toolName,omitempty" yaml:"toolName,omitempty"`
+	ArgumentsTemplate         string            `json:"argumentsTemplate,omitempty" yaml:"argumentsTemplate,omitempty"`
+	DefiniteRejectionStatuses []int             `json:"definiteRejectionStatuses,omitempty" yaml:"definiteRejectionStatuses,omitempty"`
+	Extract                   map[string]string `json:"extract,omitempty" yaml:"extract,omitempty"`
 }
 
 // DriftCheck configures post-forward drift detection during rollback.

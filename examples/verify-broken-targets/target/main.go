@@ -91,7 +91,10 @@ func normalizeMode(m string) string {
 }
 
 func parseDelta(mode string, defaultDelta int64) (int64, string, bool) {
-	rawJSON := os.Getenv("SAGAD_TEST_INPUT_JSON")
+	rawJSON := os.Getenv("SAGAD_INPUT_PAYLOAD")
+	if rawJSON == "" {
+		rawJSON = os.Getenv("SAGAD_TEST_INPUT_JSON")
+	}
 	if rawJSON == "" {
 		return defaultDelta, "", false
 	}

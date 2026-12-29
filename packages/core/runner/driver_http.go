@@ -287,10 +287,31 @@ func (d *HTTPDriver) listStripeBalanceTxns(ctx context.Context, baseURL string, 
 	return all, nil
 }
 
+func isExplicitDefiniteRejection(op *ocs.Operation, code int) bool {
+	if code < 400 || code >= 500 || code == http.StatusRequestTimeout || code == http.StatusTooManyRequests || code == 524 {
+		return false
+	}
+	if op != nil && len(op.DefiniteRejectionStatuses) > 0 {
+		for _, allowed := range op.DefiniteRejectionStatuses {
+			if allowed == code {
+				return true
+			}
+		}
+		return false
+	}
+	// Safe pre-commit client rejections with readable body.
+	switch code {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusUnprocessableEntity:
+		return true
+	default:
+		return false
+	}
+}
+
 func (d *HTTPDriver) do(ctx context.Context, m *ocs.Manifest, op *ocs.Operation, tc TemplateContext) (*ExecResult, error) {
 	renderedURL, err := RenderTemplate(op.URL, tc)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrNonRetryable, err)
+		return nil, fmt.Errorf("%w: %w: %v", ErrPreDispatch, ErrNonRetryable, err)
 	}
 	if !strings.HasPrefix(renderedURL, "https://") && !strings.HasPrefix(renderedURL, "http://") {
 		return nil, fmt.Errorf("%w: unsupported URL scheme in %q", ErrSSRFBlocked, renderedURL)
@@ -300,7 +321,7 @@ func (d *HTTPDriver) do(ctx context.Context, m *ocs.Manifest, op *ocs.Operation,
 	if op.BodyTemplate != "" {
 		renderedBody, err := RenderTemplate(op.BodyTemplate, tc)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrNonRetryable, err)
+			return nil, fmt.Errorf("%w: %w: %v", ErrPreDispatch, ErrNonRetryable, err)
 		}
 		bodyReader = strings.NewReader(renderedBody)
 	}
@@ -314,12 +335,12 @@ func (d *HTTPDriver) do(ctx context.Context, m *ocs.Manifest, op *ocs.Operation,
 
 	httpReq, err := http.NewRequestWithContext(callCtx, op.Method, renderedURL, bodyReader)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrNonRetryable, err)
+		return nil, fmt.Errorf("%w: %w: %v", ErrPreDispatch, ErrNonRetryable, err)
 	}
 	for k, v := range op.Headers {
 		renderedVal, err := RenderTemplate(v, tc)
 		if err != nil {
-			return nil, fmt.Errorf("%w: header %s: %v", ErrNonRetryable, k, err)
+			return nil, fmt.Errorf("%w: %w: header %s: %v", ErrPreDispatch, ErrNonRetryable, k, err)
 		}
 		httpReq.Header.Set(k, renderedVal)
 	}
@@ -335,8 +356,11 @@ func (d *HTTPDriver) do(ctx context.Context, m *ocs.Manifest, op *ocs.Operation,
 	if err != nil {
 		// Pre-connect DNS lookup or SSRF errors prove the request never reached the target.
 		var dnsErr *net.DNSError
-		if errors.Is(err, ErrSSRFBlocked) || errors.As(err, &dnsErr) {
+		if errors.Is(err, ErrSSRFBlocked) {
 			return nil, err
+		}
+		if errors.As(err, &dnsErr) {
+			return nil, fmt.Errorf("%w: %w", ErrPreDispatch, err)
 		}
 		return nil, fmt.Errorf("%w: %w", ErrIndeterminateOutcome, err)
 	}
@@ -347,14 +371,17 @@ func (d *HTTPDriver) do(ctx context.Context, m *ocs.Manifest, op *ocs.Operation,
 		return nil, fmt.Errorf("%w: read response: %w", ErrIndeterminateOutcome, err)
 	}
 	if len(respBody) > maxHTTPResponseBytes {
-		return nil, fmt.Errorf("%w: response exceeded %d byte limit", ErrNonRetryable, maxHTTPResponseBytes)
+		return nil, fmt.Errorf("%w: %w: %w (%d byte limit)", ErrBodyTooLarge, ErrIndeterminateOutcome, ErrNonRetryable, maxHTTPResponseBytes)
 	}
 
 	if resp.StatusCode == http.StatusPreconditionFailed {
 		return nil, fmt.Errorf("%w: http 412 precondition failed from %s %s", ErrDriftDetected, op.Method, renderedURL)
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return nil, fmt.Errorf("%w: %w: http %d from %s %s", ErrPermissionDenied, ErrNonRetryable, resp.StatusCode, op.Method, renderedURL)
+		if isExplicitDefiniteRejection(op, resp.StatusCode) {
+			return nil, fmt.Errorf("%w: %w: %w: http %d from %s %s", ErrPermissionDenied, ErrDefiniteRejection, ErrNonRetryable, resp.StatusCode, op.Method, renderedURL)
+		}
+		return nil, fmt.Errorf("%w: %w: %w: http %d from %s %s", ErrPermissionDenied, ErrIndeterminateOutcome, ErrNonRetryable, resp.StatusCode, op.Method, renderedURL)
 	}
 	if resp.StatusCode >= 400 {
 		if isRetryableHTTPStatus(m, resp.StatusCode) {
@@ -363,7 +390,10 @@ func (d *HTTPDriver) do(ctx context.Context, m *ocs.Manifest, op *ocs.Operation,
 				msg:  fmt.Sprintf("http %d from %s %s", resp.StatusCode, op.Method, renderedURL),
 			}
 		}
-		return nil, fmt.Errorf("%w: http %d from %s %s", ErrNonRetryable, resp.StatusCode, op.Method, renderedURL)
+		if isExplicitDefiniteRejection(op, resp.StatusCode) {
+			return nil, fmt.Errorf("%w: %w: http %d from %s %s", ErrDefiniteRejection, ErrNonRetryable, resp.StatusCode, op.Method, renderedURL)
+		}
+		return nil, fmt.Errorf("%w: %w: http %d from %s %s", ErrIndeterminateOutcome, ErrNonRetryable, resp.StatusCode, op.Method, renderedURL)
 	}
 
 	extracted := make(map[string]any)
@@ -371,7 +401,13 @@ func (d *HTTPDriver) do(ctx context.Context, m *ocs.Manifest, op *ocs.Operation,
 		var parsed map[string]any
 		dec := json.NewDecoder(bytes.NewReader(respBody))
 		dec.UseNumber()
-		if err := dec.Decode(&parsed); err == nil && parsed != nil {
+		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		isJSONResp := strings.Contains(ct, "application/json")
+		if err := dec.Decode(&parsed); err != nil {
+			if len(op.Extract) > 0 || isJSONResp {
+				return nil, fmt.Errorf("%w: %w: invalid json response on http %d: %v", ErrIndeterminateOutcome, ErrNonRetryable, resp.StatusCode, err)
+			}
+		} else if parsed != nil {
 			if len(op.Extract) > 0 {
 				for outKey, jsonPath := range op.Extract {
 					if val, extractErr := ExtractDotPath(parsed, jsonPath); extractErr == nil {

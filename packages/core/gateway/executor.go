@@ -1147,6 +1147,11 @@ func (e *Executor) buildRollbackLeftovers(ctx context.Context, runID string) *le
 			if entry := dlqByStep[s.StepSeq]; entry != nil {
 				got = redact.Scrub(fmt.Sprintf("%s: %s", entry.Reason, entry.ErrorDetail))
 				switch entry.Reason {
+				case "unknown_outcome_unresolved":
+					if rep.ReasonCode == "" {
+						rep.ReasonCode = "UNCERTAIN_WRITE_NOT_PROVEN_ABSENT"
+					}
+					rep.Recommendations = append(rep.Recommendations, fmt.Sprintf("Step %d (%s) has an uncertain post-dispatch outcome (UNKNOWN); verify target state manually before compensating or resolving DLQ %s.", s.StepSeq, s.ToolName, entry.ID))
 				case "UNDO_PERMISSION_DENIED":
 					if rep.ReasonCode == "" {
 						rep.ReasonCode = "UNDO_PERMISSION_DENIED"
