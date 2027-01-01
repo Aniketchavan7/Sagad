@@ -261,6 +261,7 @@ jobs:
 | [`cmd/sagactl/`](cmd/sagactl/) | `sagactl` CLI (`verify`, `score`, `demo`, `validate`, `pr-comment`, `watch`, `runs`, `dlq`, `tool`) |
 | [`packages/core/`](packages/core/) | Core Apache-2.0 verifier, runner, ledger, audit chain, policy engine, and secret redactor |
 | [`sdks/python/`](sdks/python/README.md) | Zero-dependency Python SDK (`SagadClient` and `@undoable` decorator) |
+| [`sdks/typescript/`](sdks/typescript/README.md) | Zero-dependency TypeScript client for Node 22+ |
 | [`ROADMAP.md`](ROADMAP.md) | Shipped baseline, `v0.3.3`–`v0.4.0` plans, and frozen scope |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release history |
 
@@ -270,6 +271,7 @@ jobs:
 
 - **`sagad` runtime gateway (pre-1.0, frozen for feature expansion):** Optional fail-closed MCP proxy with SQLite/Postgres ledger, DLQ, TLS 1.3, and `--watch-only` shadow mode. See [`docs/gateway.md`](docs/gateway.md) and [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md).
 - **Python SDK (`sdks/python/`):** Thin zero-dependency client and `@undoable(revert=..., probe=...)` decorator that records `IN_FLIGHT` intent before execution and reports redacted leftovers on rollback failure. Active development remains focused on `sagactl` CI verification.
+- **TypeScript SDK ([`sdks/typescript/`](sdks/typescript/README.md)):** Zero-dependency client for Node 22+ that repeats a call with the same run id and idempotency key, so a lost answer never writes twice. Build it from source.
 
 ---
 
