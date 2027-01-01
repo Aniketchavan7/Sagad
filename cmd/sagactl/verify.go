@@ -19,6 +19,7 @@ func newVerifyCmd() *cobra.Command {
 	var (
 		manifestPath     string
 		suitePath        string
+		chainPath        string
 		reportOut        string
 		inputPath        string
 		targetURL        string
@@ -141,6 +142,7 @@ func newVerifyCmd() *cobra.Command {
 
 			opts := verify.Options{
 				ManifestPath:     manifestPath,
+				ChainPath:        chainPath,
 				Input:            inputMap,
 				TargetURL:        targetURL,
 				PostgresDSN:      postgresDSN,
@@ -167,6 +169,8 @@ func newVerifyCmd() *cobra.Command {
 				Seed:             seed,
 			}
 			switch {
+			case chainPath != "":
+				opts.Mode = verify.ModeChain
 			case hasScript:
 				opts.Mode = verify.ModeScript
 			case hasMCP:
@@ -174,7 +178,7 @@ func newVerifyCmd() *cobra.Command {
 			case hasManifest:
 				opts.Mode = verify.ModeManifest
 			default:
-				return errors.New("specify --probe/--act/--undo (script mode), --manifest <path.yaml>, --mcp-url <url>, or --mcp-cmd <command>")
+				return errors.New("specify --probe/--act/--undo (script mode), --manifest <path.yaml>, --chain <path.yaml>, --mcp-url <url>, or --mcp-cmd <command>")
 			}
 
 			if runs > 1 {
@@ -421,6 +425,7 @@ func newVerifyCmd() *cobra.Command {
 
 	cmd.Flags().StringVar(&manifestPath, "manifest", "", "Path to OCS v0.1 YAML manifest (manifest mode)")
 	cmd.Flags().StringVar(&suitePath, "suite", "", "Path to multi-API verification suite YAML file")
+	cmd.Flags().StringVar(&chainPath, "chain", "", "Path to a multi-step chain YAML file: crash, lost answer, and drift between every two steps, then rollback")
 	cmd.Flags().StringVar(&reportOut, "report-out", "", "Optional path to write Markdown suite report")
 	cmd.Flags().BoolVar(&stamp, "stamp", false, "Stamp manifest annotations with verification-status=verified and SHA-256 on full pass")
 	cmd.Flags().StringVar(&inputPath, "input", "", "Path to JSON file containing sample tool arguments")
@@ -457,5 +462,16 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().StringVar(&resetCmd, "reset", "", "Optional fixture reset command executed before each trial")
 	cmd.Flags().BoolVar(&resetAfter, "reset-after", false, "Run --reset once after the final trial completes")
 	cmd.Flags().Float64Var(&maxFailRate, "max-fail-rate", 0.0, "Maximum allowed fraction of failed runs (0.0 to 1.0)")
+
+	// A chain file describes its steps completely, so a flag for a single tool would be ignored.
+	for _, single := range []string{
+		"suite", "manifest", "stamp", "input", "target-url", "postgres-dsn", "stripe-test-key-env",
+		"drift-hook", "guard-setup-hook", "compensation-rule", "mcp-url", "mcp-cmd", "mcp-env", "mcp-inherit-env",
+		"action-tool", "undo-tool", "probe-tool",
+		"probe", "act", "undo", "control-probe", "concurrent-act", "torture", "nastier", "seed",
+		"ignore-fields", "settle-ms", "timeout",
+	} {
+		cmd.MarkFlagsMutuallyExclusive("chain", single)
+	}
 	return cmd
 }
