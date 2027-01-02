@@ -539,3 +539,25 @@ spec:
 		t.Fatal("args without command must be rejected")
 	}
 }
+
+func TestDriftWarning(t *testing.T) {
+	for _, tc := range []struct {
+		name, etag, header string
+		want               bool
+	}{
+		{"missing", "", "", true}, {"etag only", "$.etag", "", true}, {"header only", " ", "If-Match", true}, {"complete", "$.etag", "If-Match", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := new(ocs.Manifest)
+			m.Spec.Driver = ocs.DriverHTTP
+			m.Spec.DriftCheck = &ocs.DriftCheck{Mode: "strict_cas", ETagPath: tc.etag, IfMatchHeader: tc.header}
+			if got := ocs.DriftWarning(m); (got != "") != tc.want {
+				t.Fatalf("warning=%q", got)
+			}
+			m.Spec.Driver = ocs.DriverPostgres
+			if got := ocs.DriftWarning(m); got != "" {
+				t.Fatal(got)
+			}
+		})
+	}
+}
