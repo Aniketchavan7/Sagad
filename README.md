@@ -27,6 +27,8 @@ sagactl demo
 
 Real output captured from `sagactl demo`:
 
+![A broken rollback exits with code 2 and a working rollback passes](docs/assets/demo.gif)
+
 ```text
 Sagad Zero-Setup Demo (embedded SQLite ledger + strict in-process Stripe simulator)
 
